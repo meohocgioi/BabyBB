@@ -4,10 +4,11 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.37.2"
+VERSION = "1.37.3"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.37.3", ["Sửa lỗi dòng Realized trên /status còn giữ PnL của position cũ cùng coin (đã đóng) khi mở lại coin đó ngay sau — position mới tính Realized từ 0"]),
     ("1.37.2", ["Bỏ phần thêm của 1.37.1 (khoảng cách tới TP, báo \"Không kịp\") cho tool gọn — Trailing gỡ TP giữ như 1.37.0"]),
     ("1.37.0", ["Trailing Stop: nếu position đang có TP trên sàn, bot hỏi trước — 🧵 Gỡ TP, để trailing chạy (gỡ TP rồi đặt trailing, SL giữ nguyên) hoặc Giữ TP (chạm TP trước thì vẫn đóng ở TP)"]),
     ("1.36.4", ["/per khi Telegram đang giới hạn bot: gửi bảng chữ, không kèm biểu đồ (ảnh bị chặn lâu hơn tin chữ) — không còn mất cả tin trả lời"]),
@@ -1680,6 +1681,11 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         log(msg); asyncio.create_task(notify(msg))
         return msg
     cfg.setdefault("tpsl_src", {})[symbol] = source.split()[0] if source else "Lệnh"      # nguon TP / SL (cho Position History)
+    if not acc_positions(symbol):              # mo position MOI cua coin nay -> Realized cua lan truoc khong con lien quan
+        by = (cfg.get("realized") or {}).get("by") or {}
+        if by.pop(symbol, None) is not None:
+            log(f"Realized {coin_of(symbol)}: xoá số của position cũ (đã đóng) — position mới tính từ 0")
+        cfg.setdefault("rz_new", {})[symbol] = time.time()   # khong tinh lai tu lich su (lich su la cua position cu)
     res = await asyncio.gather(*(open_one(c, symbol, notional, tp, sl, price, allin, side) for c in clients))
     ms = int((time.time() - t0) * 1000)
     if allin:
@@ -2006,7 +2012,10 @@ def rz_tidy():
     _rz_tried.intersection_update(open_syms)
     if gone:
         save_cfg()
+    fresh = cfg.get("rz_new") or {}
     for sym in open_syms - set(by) - _rz_tried:
+        if time.time() - fresh.get(sym, 0) < 2 * 86400:
+            continue                           # position mo boi tool sau ban 1.37.3: Realized tu dong ghi, khong can tinh lai
         _rz_tried.add(sym)
         asyncio.create_task(rz_backfill(sym))
 

@@ -4,10 +4,11 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.37.3"
+VERSION = "1.37.4"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.37.4", ["Bảo mật: log không còn in token bot Telegram / API key khi mạng lỗi (trước đây lỗi ConnectionTimeout in cả link có token)"]),
     ("1.37.3", ["Sửa lỗi dòng Realized trên /status còn giữ PnL của position cũ cùng coin (đã đóng) khi mở lại coin đó ngay sau — position mới tính Realized từ 0"]),
     ("1.37.2", ["Bỏ phần thêm của 1.37.1 (khoảng cách tới TP, báo \"Không kịp\") cho tool gọn — Trailing gỡ TP giữ như 1.37.0"]),
     ("1.37.0", ["Trailing Stop: nếu position đang có TP trên sàn, bot hỏi trước — 🧵 Gỡ TP, để trailing chạy (gỡ TP rồi đặt trailing, SL giữ nguyên) hoặc Giữ TP (chạm TP trước thì vẫn đóng ở TP)"]),
@@ -238,8 +239,25 @@ lev_cache = {}                   # (ten acc, symbol) -> don bay da dat tren Bybi
 PRICE_MAX_AGE = 4
 
 
+def hide_secrets(text):
+    """Khong bao gio ghi token bot / API key ra log (loi mang co the chua ca URL kem token)."""
+    text = str(text)
+    try:
+        tok = str(cfg.get("bot_token") or "")
+        if len(tok) > 10:
+            text = text.replace(tok, tok.split(":")[0] + ":***")
+        for a in cfg.get("accounts") or []:
+            for k in ("key", "secret"):
+                v = str(a.get(k) or "")
+                if len(v) > 6:
+                    text = text.replace(v, "***")
+    except Exception:
+        pass
+    return re.sub(r"(bot\d+:)[A-Za-z0-9_-]{20,}", r"\1***", text)
+
+
 def log(msg):
-    line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+    line = f"[{datetime.now().strftime('%H:%M:%S')}] {hide_secrets(msg)}"
     logs.appendleft(line)
     try:
         print(line, flush=True)
@@ -2592,7 +2610,7 @@ async def bot_api(method, _timeout=8, _quiet=False, **params):
         async with tg_http.post(url, json=params, timeout=to) as r:
             j = await r.json()
     except Exception as e:
-        j = {"ok": False, "description": f"{type(e).__name__}: {str(e)[:100]}".rstrip(": ")}
+        j = {"ok": False, "description": hide_secrets(f"{type(e).__name__}: {str(e)[:160]}").rstrip(": ")}
     if not j.get("ok") and "Too Many Requests" in str(j.get("description")):
         ra = float((j.get("parameters") or {}).get("retry_after") or 5)
         botst["flood"] = (time.time(), ra, method)

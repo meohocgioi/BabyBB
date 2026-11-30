@@ -4,10 +4,11 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.4"
+VERSION = "1.38.5"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.5", ["Tool đo liên tục 2 địa chỉ chính thức của Bybit (api.bybit.com và api.bytick.com) và tự gửi lệnh qua địa chỉ nào nhanh hơn từ mạng nhà bạn; địa chỉ đó lỗi thì tự quay về mặc định. Xem trong /debug"]),
     ("1.38.4", ["/debug có thêm 2 dòng ⚡: tốc độ mạng từ máy tới Bybit (đo 20 giây/lần) và thời gian Bybit trả lời từng lệnh của lần vào lệnh gần nhất — để biết lệnh chậm do mạng hay do sàn",
                 "Acc đang ở hedge mode: tool nhớ và gửi đúng ngay từ lần đầu (không mất 1 lượt gửi thử)"]),
     ("1.38.3", ["Đóng lệnh nhanh hơn: gửi lệnh đóng ngay theo số liệu position tool đang nhớ (cập nhật 3 giây/lần), không hỏi lại Bybit trước — còn 1 lượt gửi thay vì 2; Bybit từ chối thì tool tự hỏi lại và gửi lại",
@@ -248,6 +249,8 @@ FAST_PATHS = ("/v5/order/create", "/v5/position/set-leverage")
 order_ack = {"t": 0.0}  # luc Bybit nhan lenh cuoi cung cua lan vao lenh gan nhat
 lane_stat = {}         # do toc do mang toi Bybit (lan giu ket noi 20 giay/lan): {"t", "ms": [...]}
 order_stat = {}        # lan vao lenh gan nhat: {"t", "sym", "rt": [ms tung lan gui], "resend": so lan phai gui lai}
+ALT_BASE = {"https://api.bybit.com": "https://api.bytick.com"}   # 2 dia chi chinh thuc cua Bybit (cung 1 he thong)
+fast_base = None       # dia chi dang dung cho lenh neu NHANH HON dia chi mac dinh (tu do, tu chon) — None = mac dinh
 hedge_accs = set()     # acc dang o hedge mode (positionIdx 1/2) -> lan sau gui dung ngay tu dau
 time_offset = 0        # ms lech gio so voi Bybit
 seen_msgs = deque(maxlen=200)
@@ -421,9 +424,19 @@ class Bybit:
                             hashlib.sha256).hexdigest()
             headers.update({"X-BAPI-API-KEY": self.key, "X-BAPI-TIMESTAMP": ts,
                             "X-BAPI-RECV-WINDOW": recv, "X-BAPI-SIGN": sign})
-        sess = order_http if (order_http is not None and path in FAST_PATHS) else http
-        async with sess.request(method, url, data=data, headers=headers) as r:
-            txt = await r.text()
+        global fast_base
+        fast = order_http is not None and path in FAST_PATHS
+        sess = order_http if fast else http
+        alt = fast_base if (fast and fast_base and ALT_BASE.get(self.base) == fast_base) else None
+        if alt:
+            url = alt + url[len(self.base):]
+        try:
+            async with sess.request(method, url, data=data, headers=headers) as r:
+                txt = await r.text()
+        except Exception:
+            if alt:
+                fast_base = None           # dia chi phu truc trac -> lan gui lai (cung orderLinkId) di dia chi mac dinh
+            raise
         try:
             return json.loads(txt)
         except Exception:
@@ -579,6 +592,46 @@ async def set_lev(c, symbol, lev):
 
 
 ORDER_WARM_EVERY = 20
+_route = {"win": 0, "lose": 0}
+
+
+async def pick_route(base, burst, n):
+    """Giu san n ket noi tren dia chi dang dung cho lenh + do 3 ket noi tren dia chi con lai.
+    Dia chi phu nhanh hon >= 15% trong 3 lan do lien tiep -> chuyen lenh sang do (sau khi da mo san du ket noi);
+    het nhanh hon / loi -> quay ve dia chi mac dinh."""
+    global fast_base
+    alt = ALT_BASE.get(base)
+    if not alt:
+        fast_base = None
+        ms = await burst(base, n)
+        if ms:
+            lane_stat.update(t=time.time(), ms=ms, host=base, other=None)
+        return
+    use_alt = fast_base == alt
+    # dia chi mac dinh LUON co san n ket noi (de quay ve bat cu luc nao cung khong phai mo ket noi moi)
+    m_main, m_alt = await asyncio.gather(burst(base, n), burst(alt, n if use_alt else 3))
+    med = lambda m: m[len(m) // 2] if m else None
+    a, b = med(m_main), med(m_alt)
+    if use_alt:
+        if b is None or (a is not None and b > a * 0.95):
+            _route["lose"] += 1
+        else:
+            _route["lose"] = 0
+        if b is None or _route["lose"] >= 3:
+            fast_base = None
+            _route.update(win=0, lose=0)
+            log(f"⚡ Lệnh quay về địa chỉ mặc định của Bybit ({base.split('//')[1]})")
+    else:
+        _route["win"] = _route["win"] + 1 if (a is not None and b is not None and b < a * 0.85) else 0
+        if _route["win"] >= 3:
+            if len(await burst(alt, n)) >= n - 1:          # mo san du ket noi tren dia chi moi roi moi chuyen
+                fast_base = alt
+                _route.update(win=0, lose=0)
+                log(f"⚡ Lệnh chuyển sang địa chỉ nhanh hơn của Bybit: {alt.split('//')[1]} ({b:.0f}ms so với {a:.0f}ms)")
+    cur, oth = (m_alt, m_main) if fast_base == alt else (m_main, m_alt)
+    if cur:
+        lane_stat.update(t=time.time(), ms=cur, host=alt if fast_base == alt else base,
+                         other=(base if fast_base == alt else alt, med(oth)))
 
 
 async def order_lane_loop():
@@ -590,15 +643,16 @@ async def order_lane_loop():
             if order_http is not None and clients:
                 base = ENVS.get(cfg["env"], ENVS["mainnet"])
 
-                async def ping():
+                async def ping(b):
                     t = time.time()
-                    async with order_http.get(base + "/v5/market/time") as r:
+                    async with order_http.get(b + "/v5/market/time") as r:
                         await r.read()
                     return (time.time() - t) * 1000
-                res = await asyncio.gather(*(ping() for _ in range(2 * len(clients) + 2)), return_exceptions=True)
-                ms = sorted(x for x in res if isinstance(x, float))
-                if ms:
-                    lane_stat.update(t=time.time(), ms=ms)
+
+                async def burst(b, n):
+                    res = await asyncio.gather(*(ping(b) for _ in range(n)), return_exceptions=True)
+                    return sorted(x for x in res if isinstance(x, float))
+                await pick_route(base, burst, 2 * len(clients) + 2)
         except Exception:
             pass
         await asyncio.sleep(ORDER_WARM_EVERY)
@@ -3053,8 +3107,13 @@ def debug_text():
          "Số liệu Bybit: " + ", ".join(f"{c.name} {now - (status.get(c.name) or {}).get('t', 0):.0f}s" for c in clients)]
     if lane_stat.get("ms"):
         m = lane_stat["ms"]
-        L.append(f"⚡ Mạng tới Bybit ({now - lane_stat['t']:.0f}s trước, {len(m)} kết nối): nhanh nhất {m[0]:.0f}ms · "
+        host = str(lane_stat.get("host") or "").split("//")[-1]
+        L.append(f"⚡ Mạng tới Bybit — {host} ({now - lane_stat['t']:.0f}s trước, {len(m)} kết nối): nhanh nhất {m[0]:.0f}ms · "
                  f"giữa {m[len(m) // 2]:.0f}ms · chậm nhất {m[-1]:.0f}ms")
+        oth = lane_stat.get("other")
+        if oth:
+            L.append(f"⚡ Địa chỉ còn lại {oth[0].split('//')[-1]}: " + (f"{oth[1]:.0f}ms" if oth[1] is not None else "không tới được")
+                     + " (tool tự dùng địa chỉ nào nhanh hơn cho lệnh)")
     if order_stat.get("rt"):
         rt = sorted(order_stat["rt"])
         L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat['sym'])}, {datetime.fromtimestamp(order_stat['t']).strftime('%H:%M:%S')}): "

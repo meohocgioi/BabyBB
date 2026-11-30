@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.2"
+VERSION = "1.38.3"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.3", ["Đóng lệnh nhanh hơn: gửi lệnh đóng ngay theo số liệu position tool đang nhớ (cập nhật 3 giây/lần), không hỏi lại Bybit trước — còn 1 lượt gửi thay vì 2; Bybit từ chối thì tool tự hỏi lại và gửi lại",
+                "Tin báo đóng lệnh có số ms (lúc Bybit nhận xong lệnh đóng cuối cùng); bấm 10–70% có 1 dòng báo kết quả"]),
     ("1.38.2", ["Vào lệnh nhanh và đều hơn: lệnh và đổi đòn bẩy đi trên đường kết nối riêng tới Bybit luôn mở sẵn (không còn lúc chậm vì phải mở kết nối mới); không hỏi lại giá trước khi vào lệnh nếu giá mới cập nhật trong 8 giây",
                 "Số ms trong tin báo = lúc Bybit nhận xong lệnh cuối cùng",
                 "/lev max: tool kiểm tra chế độ ký quỹ của các acc và báo nếu acc nào Isolated"]),
@@ -737,6 +739,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 r = await create(order)
             return r
 
+        pos_dirty[c.name] = time.time()
         r = await place()
         t_ack = time.time()
         lev_err = pre_err
@@ -902,8 +905,9 @@ async def cc_close(chat, amount):
         plan = cc_plan(info, amount)
     log(f"✂️ Close Custom Size {amount:g} USDT {info['symbol']}: " + ", ".join(f"{k} {fmt(v)}" for k, v in plan.items()))
     busy["n"] += 1
+    ack, t0 = [], time.time()
     try:
-        res = await asyncio.gather(*(close_one(c, plan={info["symbol"]: plan[c.name]})
+        res = await asyncio.gather(*(close_one(c, plan={info["symbol"]: plan[c.name]}, ack=ack)
                                      for c in clients if c.name in plan))
     finally:
         busy["n"] -= 1
@@ -917,7 +921,7 @@ async def cc_close(chat, amount):
     remain = {y["c"].name: max(0.0, y["usd"] - closed.get(y["c"].name, 0)) for y in info["subs"]}
     left = sum(remain.values())
     title = (f"✂️ Đã đóng ~{done:.2f} USDT {coin_of(info['symbol'])} — còn lại ~{left:.2f} USDT"
-             if left > 0.01 else f"✂️ Đã đóng hết ~{done:.2f} USDT {coin_of(info['symbol'])}")
+             if left > 0.01 else f"✂️ Đã đóng hết ~{done:.2f} USDT {coin_of(info['symbol'])}") + ack_ms(ack, t0)
     await _send_rich(chat, *close_report(rows, title=title, remain=remain if left > 0.01 else None))
     try:                                   # gui bang /status moi ngay ben duoi de thay position con lai
         await asyncio.sleep(0.6)
@@ -1922,39 +1926,81 @@ def side_vn(side):
     return "Long" if side == "Buy" else "Short"
 
 
-async def close_one(c, pct=100, plan=None, only=None):
+pos_dirty = {}             # ten acc -> luc tool vua gui lenh (so lieu position dang nho co the da cu)
+
+
+def cached_positions(c):
+    """Position cua acc trong bang status neu con moi (< 4.5s) va da duoc cap nhat SAU lenh gan nhat cua tool.
+    -> list, hoac None neu phai hoi lai Bybit."""
+    st = status.get(c.name) or {}
+    t = st.get("t") or 0
+    if st.get("error") or time.time() - t > 4.5 or t - pos_dirty.get(c.name, 0) < 1.5:
+        return None
+    return st.get("positions")
+
+
+async def close_one(c, pct=100, plan=None, only=None, ack=None):
     """Dong pct% moi position cua 1 acc (hoac dung so luong trong plan = {symbol: qty}),
-    tra ve list dict ket qua (co phi + PnL thuc te neu lay duoc)."""
+    tra ve list dict ket qua (co phi + PnL thuc te neu lay duoc).
+    Dung so lieu position tool dang nho (cap nhat 3 giay/lan) de gui lenh NGAY, khong hoi lai Bybit truoc;
+    Bybit tu choi (position vua doi) -> hoi lai roi gui lai 1 lan. ack: list nhan thoi diem Bybit tra loi lenh."""
     rows = []
     try:
         t_ms = int(time.time() * 1000) + time_offset - 3000
-        for p in await c.positions():
-            if only and p["symbol"] != only:
-                continue
-            qty = p["size"]
+        plist = cached_positions(c)
+        from_cache = plist is not None
+        if plist is None:
+            plist = await c.positions()
+
+        def close_qty(p):
+            """-> (so luong, None) hoac (None, dong bao loi)"""
             if plan is not None:
-                if p["symbol"] not in plan:
-                    continue
-                qty = fmt(min(D(str(plan[p["symbol"]])), D(str(p["size"]))))
-            elif pct < 100:
-                if p["symbol"] not in instruments:
-                    try:
-                        await load_instruments(p["symbol"])
-                    except Exception:
-                        pass
-                ins = instruments.get(p["symbol"])
-                q = floor_step(D(p["size"]) * D(pct) / 100, ins["step"]) if ins else D(0)
-                if not ins or q < ins["min"]:
-                    need = f"~{float(ins['min']) * p['avg']:.0f} USDT" if ins else "?"
-                    rows.append({"acc": c.name, "symbol": p["symbol"], "ok": False,
-                                 "err": f"{pct}% của position (~{float(p['size']) * p['avg'] * pct / 100:.0f} USDT) nhỏ hơn mức tối thiểu {need} — chọn % lớn hơn"})
-                    continue
-                qty = fmt(q)
-            r = await c.req("POST", "/v5/order/create", {
+                return fmt(min(D(str(plan[p["symbol"]])), D(str(p["size"])))), None
+            if pct >= 100:
+                return p["size"], None
+            ins = instruments.get(p["symbol"])
+            q = floor_step(D(p["size"]) * D(pct) / 100, ins["step"]) if ins else D(0)
+            if not ins or q < ins["min"]:
+                need = f"~{float(ins['min']) * p['avg']:.0f} USDT" if ins else "?"
+                return None, {"acc": c.name, "symbol": p["symbol"], "ok": False,
+                              "err": f"{pct}% của position (~{float(p['size']) * p['avg'] * pct / 100:.0f} USDT) nhỏ hơn mức tối thiểu {need} — chọn % lớn hơn"}
+            return fmt(q), None
+
+        async def order(p, qty):
+            pos_dirty[c.name] = time.time()
+            return await c.req("POST", "/v5/order/create", {
                 "category": "linear", "symbol": p["symbol"],
                 "side": "Sell" if p["side"] == "Buy" else "Buy",
                 "orderType": "Market", "qty": qty,
                 "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"})
+        for p in list(plist):
+            if only and p["symbol"] != only:
+                continue
+            if plan is not None and p["symbol"] not in plan:
+                continue
+            if plan is None and pct < 100 and p["symbol"] not in instruments:
+                try:
+                    await load_instruments(p["symbol"])
+                except Exception:
+                    pass
+            qty, bad = close_qty(p)
+            if bad:
+                rows.append(bad)
+                continue
+            r = await order(p, qty)
+            if r.get("retCode") != 0 and from_cache:       # so lieu nho da cu -> hoi lai Bybit, gui lai 1 lan
+                fresh = await c.positions()
+                p2 = next((x for x in fresh if x["symbol"] == p["symbol"] and x["side"] == p["side"]), None)
+                if p2 is None:
+                    continue                               # position da dong tu truoc: khong con gi de dong
+                p = p2
+                qty, bad = close_qty(p)
+                if bad:
+                    rows.append(bad)
+                    continue
+                r = await order(p, qty)
+            if ack is not None:
+                ack.append(time.time())
             ok = r.get("retCode") == 0
             frac = float(qty) / float(p["size"]) if float(p["size"]) else 1
             rows.append({"acc": c.name, "symbol": p["symbol"], "side": p["side"], "size": qty,
@@ -2166,11 +2212,16 @@ def realized_lines(always=False):
             f"Total fee = {rz['fee']:.2f} USDT"]
 
 
-async def close_partial(pct, only=None):
+def ack_ms(ack, t0):
+    return f" · {int((max(ack) - t0) * 1000)}ms" if ack and t0 else ""
+
+
+async def close_partial(pct, only=None, t0=None):
     """Dong pct% tat ca position (nut bam duoi tin /status). -> cau tom tat ngan"""
     busy["n"] += 1
+    ack = []
     try:
-        res = await asyncio.gather(*(close_one(c, pct, only=only) for c in clients))
+        res = await asyncio.gather(*(close_one(c, pct, only=only, ack=ack) for c in clients))
     finally:
         busy["n"] -= 1
     rows = [x for sub in res for x in sub]
@@ -2185,23 +2236,27 @@ async def close_partial(pct, only=None):
         else:
             log(f"❌ {x['acc']}: đóng {pct}% {x['symbol']} lỗi: {x['err']}")
     errs = [x for x in rows if not x["ok"]]
-    msg = f"Đã đóng {pct}% trên {len(done)}/{len(rows)} position"
+    msg = f"Đã đóng {pct}%{' ' + coin_of(only) if only else ''} trên {len(done)}/{len(rows)} acc{ack_ms(ack, t0)}"
+    log("✂️ " + msg)
     if errs:
         msg += f". Lỗi: {errs[0]['acc']} — {errs[0]['err']}"
     return msg
 
 
-async def close_all(only=None):
+async def close_all(only=None, t0=None):
     """-> (ban chu, blocks cua rich message). only = 1 coin (nut Close Order 100%); None = tat ca."""
     busy["n"] += 1
+    ack = []
     try:
-        res = await asyncio.gather(*(close_one(c, only=only) for c in clients))
+        res = await asyncio.gather(*(close_one(c, only=only, ack=ack) for c in clients))
     finally:
         busy["n"] -= 1
     rows = [x for sub in res for x in sub]
     prev_n = (cfg.get("realized") or {}).get("n", 0)
     add_realized(rows)
-    return close_report(rows, prev_n)
+    done = [x for x in rows if x.get("ok")]
+    title = f"🛑 Đã đóng {len(done)}/{len(rows)} position{ack_ms(ack, t0)}" if rows else None
+    return close_report(rows, prev_n, title=title)
 
 
 def close_report(rows, prev_n=0, title=None, remain=None):
@@ -3298,16 +3353,16 @@ async def handle_callback(cq):
             return await answer("Chọn position trước", True)
         live["confirm"] = None
         live["menu"] = None
+        t0 = time.time()
         log(f"✂️ Đóng {pct}% {sym} (nút dưới /status)")
         asyncio.create_task(answer(f"Đang đóng {pct}% {coin_of(sym)}…"))
         if pct == 100:
-            send_rich(live["chat"] or cfg["bot_owner_id"], *(await close_all(sym)))
+            send_rich(live["chat"] or cfg["bot_owner_id"], *(await close_all(sym, t0)))
             live_refresh_now()
             return
-        msg = await close_partial(pct, sym)
+        msg = await close_partial(pct, sym, t0)
         live_refresh_now()
-        if "Lỗi" in msg or "Không có" in msg:
-            send(live["chat"] or cfg["bot_owner_id"], "✂️ " + msg)
+        send(live["chat"] or cfg["bot_owner_id"], "✂️ " + msg)
 
 REFRESH_CHOICES = (3, 5, 10)
 SLOW_CHOICES = (10, 30, 60)
@@ -4705,7 +4760,7 @@ async def handle_update(u):
                 return
             elif cmd == "/close":
                 log("🛑 Close all (từ Telegram)")
-                send_rich(chat, *(await close_all()))
+                send_rich(chat, *(await close_all(t0=time.time())))
                 return
             elif cmd == "/status":
                 asyncio.create_task(start_live(chat, umid))

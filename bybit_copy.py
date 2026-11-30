@@ -4,10 +4,13 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.1"
+VERSION = "1.38.2"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.2", ["Vào lệnh nhanh và đều hơn: lệnh và đổi đòn bẩy đi trên đường kết nối riêng tới Bybit luôn mở sẵn (không còn lúc chậm vì phải mở kết nối mới); không hỏi lại giá trước khi vào lệnh nếu giá mới cập nhật trong 8 giây",
+                "Số ms trong tin báo = lúc Bybit nhận xong lệnh cuối cùng",
+                "/lev max: tool kiểm tra chế độ ký quỹ của các acc và báo nếu acc nào Isolated"]),
     ("1.38.1", ["Mua thêm vào position đang có mà phải nâng đòn bẩy: tính size có trừ sẵn phí và dự phòng, đổi đòn bẩy trước rồi mới gửi lệnh — lệnh qua ngay lần đầu, nhanh hơn (trước đây bị Bybit từ chối rồi mới tính lại)",
                 "Tin báo vào lệnh gọn hơn: chỉ còn 1 câu giảm size; không đổi được đòn bẩy thì ghi ngắn và không hiện sai mức đòn bẩy"]),
     ("1.38.0", ["Bỏ nút 🏆 WSOT trong /per (sự kiện WSOT 2026 đã kết thúc)",
@@ -236,6 +239,9 @@ status = {}            # name -> {balance, positions:[...], error}
 instruments = {}       # symbol -> {step, min, maxmkt, tick, maxlev}
 clients = []           # list[Bybit]
 http = None            # aiohttp.ClientSession
+order_http = None      # session RIENG cho lenh vao / doi don bay: ket noi toi Bybit luon mo san (khong cho bat tay TLS)
+FAST_PATHS = ("/v5/order/create", "/v5/position/set-leverage")
+order_ack = {"t": 0.0}  # luc Bybit nhan lenh cuoi cung cua lan vao lenh gan nhat
 time_offset = 0        # ms lech gio so voi Bybit
 seen_msgs = deque(maxlen=200)
 prices = {"t": 0.0, "map": {}}   # gia moi nhat cua tat ca hop dong (cap nhat moi giay)
@@ -408,7 +414,8 @@ class Bybit:
                             hashlib.sha256).hexdigest()
             headers.update({"X-BAPI-API-KEY": self.key, "X-BAPI-TIMESTAMP": ts,
                             "X-BAPI-RECV-WINDOW": recv, "X-BAPI-SIGN": sign})
-        async with http.request(method, url, data=data, headers=headers) as r:
+        sess = order_http if (order_http is not None and path in FAST_PATHS) else http
+        async with sess.request(method, url, data=data, headers=headers) as r:
             txt = await r.text()
         try:
             return json.loads(txt)
@@ -564,6 +571,27 @@ async def set_lev(c, symbol, lev):
         return str(e)
 
 
+ORDER_WARM_EVERY = 20
+
+
+async def order_lane_loop():
+    """Giu san 2 ket noi / acc (+2) toi Bybit tren lan rieng cho lenh: 20 giay goi nhe 1 lan de ket noi khong bi dong.
+    Luc /buy, /sell: lenh + doi don bay cua moi acc di ngay tren ket noi co san, khong dung chung voi cac
+    lan hoi so du / gia dang chay nen khong bao gio phai mo ket noi moi (mat them 2 luot di-ve)."""
+    while True:
+        try:
+            if order_http is not None and clients:
+                base = ENVS.get(cfg["env"], ENVS["mainnet"])
+
+                async def ping():
+                    async with order_http.get(base + "/v5/market/time") as r:
+                        await r.read()
+                await asyncio.gather(*(ping() for _ in range(2 * len(clients) + 2)), return_exceptions=True)
+        except Exception:
+            pass
+        await asyncio.sleep(ORDER_WARM_EVERY)
+
+
 async def price_loop():
     """Lay gia tat ca hop dong moi giay de luc vao lenh khong phai hoi gia nua."""
     while True:
@@ -583,8 +611,11 @@ async def price_loop():
         await asyncio.sleep(1)
 
 
+ORDER_PRICE_AGE = 8    # vao lenh: gia cu toi 8 giay van dung de tinh so luong (TP/SL duoc dat lai theo entry that sau khi khop)
+
+
 async def get_price(symbol):
-    if time.time() - prices["t"] <= PRICE_MAX_AGE and symbol in prices["map"]:
+    if time.time() - prices["t"] <= ORDER_PRICE_AGE and symbol in prices["map"]:
         return prices["map"][symbol], None
     r = await public_client().req("GET", "/v5/market/tickers",
                                   {"category": "linear", "symbol": symbol}, auth=False)
@@ -707,6 +738,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             return r
 
         r = await place()
+        t_ack = time.time()
         lev_err = pre_err
         if lev_task:
             lev_err = await lev_task
@@ -745,6 +777,9 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         if r.get("retCode") != 0:
             extra = f" | đặt đòn bẩy x{lev:g} lỗi: {lev_err}" if lev_err else ""
             return f"❌ {c.name}: vào lệnh lỗi: {r.get('retMsg')}{extra}"
+        if tries or n_try[0] > 1:
+            t_ack = time.time()        # phai gui lai -> tinh theo lan gui cuoi
+        order_ack["t"] = max(order_ack["t"], t_ack)
         lev_txt = f"x{lev:g}"
         if lev_err:                    # lenh da vao o don bay dang co san tren Bybit
             old = lev_cache.get((c.name, symbol))
@@ -1727,8 +1762,9 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         if by.pop(symbol, None) is not None:
             log(f"Realized {coin_of(symbol)}: xoá số của position cũ (đã đóng) — position mới tính từ 0")
         cfg.setdefault("rz_new", {})[symbol] = time.time()   # khong tinh lai tu lich su (lich su la cua position cu)
+    order_ack["t"] = 0.0
     res = await asyncio.gather(*(open_one(c, symbol, notional, tp, sl, price, allin, side) for c in clients))
-    ms = int((time.time() - t0) * 1000)
+    ms = int(((order_ack["t"] or time.time()) - t0) * 1000)
     if allin:
         mx = instruments[symbol]["maxlev"]
         lv = mx if allin[0] == "max" else min(allin[1], mx)
@@ -2571,6 +2607,26 @@ def allin_setting():
         return ("lev", f) if 1 <= f <= 200 else None
     except ValueError:
         return None
+
+
+async def margin_mode_note():
+    """/lev max: Cross Margin thi don bay max khong lam gia thanh ly gan hon; Isolated thi co -> canh bao."""
+    async def one(c):
+        try:
+            r = await c.req("GET", "/v5/account/info")
+            return c.name, str((r.get("result") or {}).get("marginMode") or "?")
+        except Exception:
+            return c.name, "?"
+    res = await asyncio.gather(*(one(c) for c in clients))
+    iso = [n for n, m in res if m == "ISOLATED_MARGIN"]
+    unk = [n for n, m in res if m == "?"]
+    if iso:
+        return (f"⚠️ {', '.join(iso)} đang ở Isolated Margin: đòn bẩy max làm giá thanh lý GẦN hơn nhiều. "
+                "Nên chuyển các acc này sang Cross Margin trên Bybit, hoặc dùng /lev auto.")
+    if unk:
+        return f"Chưa kiểm tra được chế độ ký quỹ của {', '.join(unk)} — xem trên Bybit: phải là Cross Margin thì đòn bẩy max mới không làm giá thanh lý gần hơn."
+    return ("✅ Cả " + str(len(res)) + " acc đang ở Cross Margin: đòn bẩy max không làm giá thanh lý gần hơn (thanh lý tính theo size và số dư cả tài khoản), "
+            "chỉ giúp lệnh đi thẳng 1 lượt, không phải đổi đòn bẩy.")
 
 
 def lev_label():
@@ -4676,6 +4732,8 @@ async def handle_update(u):
                     reply = (f"⚙️ Đã đặt đòn bẩy: {lev_label()} cho tất cả sub account.\n"
                              "Áp dụng cho /buy, /sell và lệnh từ kênh (/buyall, /sellall luôn dùng max của coin). Coin nào max thấp hơn thì tool tự hạ xuống max của coin đó; "
                              "size cần đòn bẩy cao hơn thì tool tự nâng lên.")
+                    if arg == "max":
+                        reply += "\n" + await margin_mode_note()
                 else:
                     reply = f"Đòn bẩy hiện tại: {lev_label()}\nDùng: /lev auto (tự chọn theo size), /lev 10 (từ 1 đến 200) hoặc /lev max"
             elif cmd in ("/buyall", "/sellall"):
@@ -4992,9 +5050,13 @@ async def guard(req, handler):
 async def main():
     global http, tg_http
     load_cfg()
+    global order_http
     http = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=10),
         connector=aiohttp.TCPConnector(limit=50, keepalive_timeout=60))
+    order_http = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=10),
+        connector=aiohttp.TCPConnector(limit=40, keepalive_timeout=75))
     tg_http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, keepalive_timeout=90))
     load_balance_log()
     rebuild_clients()
@@ -5034,6 +5096,7 @@ async def main():
     asyncio.create_task(close_watch_loop())
     asyncio.create_task(plan_loop())
     asyncio.create_task(price_loop())
+    asyncio.create_task(order_lane_loop())
     asyncio.create_task(web_listen_loop())
     await asyncio.Event().wait()
 

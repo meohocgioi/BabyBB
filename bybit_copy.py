@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.1"
+VERSION = "1.39.2"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.2", ["Lệnh đầu tiên qua WebSocket không còn chậm ~450ms: ngay khi kết nối, tool tự \"làm nóng\" đường lệnh của từng acc bằng 1 yêu cầu huỷ một lệnh không tồn tại (vô hại), lặp lại 45 giây/lần; /debug ghi thời gian các lần làm nóng",
+                "Edit TP / Edit SL nhanh hơn: không hỏi lại position trước khi đặt, và đi trên đường kết nối mở sẵn (cùng với Custom TP-SL, Trailing, Template)"]),
     ("1.39.1", ["Lệnh đầu tiên của 1 coin không còn chậm ~450ms: ở /lev auto và Cross Margin, tool không đổi đòn bẩy cùng lúc với lệnh nữa (việc đổi đòn bẩy làm Bybit xử lý lệnh chậm hẳn). Đòn bẩy trên sàn đã đủ thì giữ nguyên; chỉ đổi khi Bybit báo thiếu ký quỹ, hoặc khi bạn đặt /lev cố định",
                 "Tool nhớ đòn bẩy của từng coin qua các lần khởi động lại"]),
     ("1.39.0", ["Tuỳ chọn mới trong /setting: ⚡ Gửi lệnh qua WebSocket (mặc định Tắt) — lệnh vào / đóng đi trên 1 kết nối cố định tới Bybit cho từng acc, để tốc độ đều hơn; trục trặc thì tự gửi lại bằng đường thường với cùng mã lệnh (không vào trùng)",
@@ -274,7 +276,7 @@ def order_session():
         return order_lanes[0] if order_lanes else None
     free = [i for i in (0, 1) if not lane_busy[i]]
     return order_lanes[max(free, key=lambda k: lane_t[k]) if free else 0]
-FAST_PATHS = ("/v5/order/create", "/v5/position/set-leverage")
+FAST_PATHS = ("/v5/order/create", "/v5/position/set-leverage", "/v5/position/trading-stop")
 order_ack = {"t": 0.0}  # luc Bybit nhan lenh cuoi cung cua lan vao lenh gan nhat
 lane_stat = {}         # do toc do mang toi Bybit (lan giu ket noi 20 giay/lan): {"t", "ms": [...]}
 order_stat = {}        # lan vao lenh gan nhat: {"t", "sym", "rt": [ms tung lan gui], "resend": so lan phai gui lai}
@@ -759,6 +761,7 @@ WS_TRADE = {"https://api.bybit.com": "wss://stream.bybit.com/v5/trade",
             "https://api-testnet.bybit.com": "wss://stream-testnet.bybit.com/v5/trade"}    # Demo Trading: Bybit khong ho tro
 WS_PING_EVERY = 10
 WS_ORDER_TIMEOUT = 2.5
+WS_WARM_EVERY = 45         # "lam nong" duong lenh cua moi ket noi: lenh dau tien tren 1 ket noi WebSocket moi cham ~450ms
 WS_GATEWAY_ERR = (10016, 10019, 10403, 10404, 10429, 20006)     # loi cua cong WebSocket: lenh CHUA duoc xu ly -> di REST
 ws_trade = {}          # ten acc -> WsTrade
 ws_http = None
@@ -779,10 +782,35 @@ class WsTrade:
     def __init__(self, c):
         self.c, self.ws, self.ok, self.pending = c, None, False, {}
         self.rt, self.err, self.since, self.ping_t = deque(maxlen=60), "", 0.0, 0.0
+        self.warm0, self.warm = None, deque(maxlen=40)     # thoi gian lan lam nong dau tien / cac lan sau
         self.task = asyncio.create_task(self.run())
 
     def ready(self):
         return self.ok and self.ws is not None and not self.ws.closed
+
+    async def _warm(self):
+        """Gui 1 yeu cau HUY mot lenh KHONG TON TAI (Bybit tra loi 'khong co lenh nay', khong anh huong gi) de duong
+        xu ly lenh cua ket noi nay duoc mo san: lenh that dau tien khong phai ganh ~450ms khoi dong. Lap lai 45s/lan
+        de giu nong va do xem duong lenh co bi nguoi lai khong. Xong lan dau moi cho phep gui lenh that qua ket noi."""
+        first = True
+        try:
+            while True:
+                t = time.time()
+                try:
+                    await self._call("order.cancel", {"category": "linear", "symbol": "BTCUSDT",
+                                                      "orderLinkId": "bbwarm" + os.urandom(6).hex()}, 4)
+                    ms = (time.time() - t) * 1000
+                    if first:
+                        self.warm0 = ms
+                    else:
+                        self.warm.append(ms)
+                except WsFail:
+                    pass
+                if first:
+                    first, self.ok, self.since = False, True, time.time()
+                await asyncio.sleep(WS_WARM_EVERY)
+        except Exception:
+            pass
 
     async def _ping(self, ws):
         try:
@@ -799,7 +827,7 @@ class WsTrade:
             if not url or ws_http is None:
                 await asyncio.sleep(5)
                 continue
-            ws = pinger = None
+            ws = pinger = warmer = None
             try:
                 ws = await asyncio.wait_for(ws_http.ws_connect(url, heartbeat=None), 10)
                 exp = int(time.time() * 1000) + time_offset + 10000
@@ -809,11 +837,12 @@ class WsTrade:
                 j = json.loads(m.data) if m.type == aiohttp.WSMsgType.TEXT else {}
                 if j.get("retCode") != 0:
                     raise RuntimeError(f"đăng nhập bị từ chối: {j.get('retMsg') or m.type}")
-                self.ws, self.ok, self.since = ws, True, time.time()
+                self.ws = ws                       # self.ok bat len sau khi lam nong xong (trong _warm)
                 if self.err:
                     log(f"WebSocket lệnh {self.c.name}: đã kết nối lại")
                 self.err = ""
                 pinger = asyncio.create_task(self._ping(ws))
+                warmer = asyncio.create_task(self._warm())
                 async for m in ws:
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
@@ -836,8 +865,9 @@ class WsTrade:
                 self.err = msg
             finally:
                 self.ok, self.ws = False, None
-                if pinger:
-                    pinger.cancel()
+                for t_ in (pinger, warmer):
+                    if t_:
+                        t_.cancel()
                 for f in self.pending.values():
                     if not f.done():
                         f.set_exception(WsFail(True))
@@ -853,19 +883,24 @@ class WsTrade:
         """Gui 1 lenh, cho Bybit tra loi. -> dict giong REST ({retCode, retMsg, result})."""
         if not self.ready():
             raise WsFail(False)
+        return await self._call("order.create", body, WS_ORDER_TIMEOUT)
+
+    async def _call(self, op, body, timeout):
+        if self.ws is None or self.ws.closed:
+            raise WsFail(False)
         rid = os.urandom(12).hex()
         fut = asyncio.get_running_loop().create_future()
         self.pending[rid] = fut
         msg = {"reqId": rid, "header": {"X-BAPI-TIMESTAMP": str(int(time.time() * 1000) + time_offset),
                                         "X-BAPI-RECV-WINDOW": "10000"},
-               "op": "order.create", "args": [body]}
+               "op": op, "args": [body]}
         try:
             await self.ws.send_str(json.dumps(msg, separators=(",", ":")))
         except Exception:
             self.pending.pop(rid, None)
             raise WsFail(True)
         try:
-            j = await asyncio.wait_for(fut, WS_ORDER_TIMEOUT)
+            j = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
             self.pending.pop(rid, None)
             raise WsFail(True)
@@ -3316,7 +3351,7 @@ async def _set_tpsl_all(kind, pct, only=None):
         async def one(c):
             out = []
             try:
-                for p in await c.positions():
+                for p in (cached_positions(c) or await c.positions()):     # so lieu dang nho con moi -> khong hoi lai
                     sym = p["symbol"]
                     if only and sym != only:
                         continue
@@ -3434,6 +3469,11 @@ def debug_text():
             line += (f" · {len(allrt)} lần đo: nhanh nhất {allrt[0]:.0f}ms · giữa {allrt[len(allrt) // 2]:.0f}ms · "
                      f"chậm nhất {allrt[-1]:.0f}ms · {slow} lần chậm bất thường")
         L.append(line)
+        w0 = sorted(w.warm0 for w in ws_trade.values() if w.warm0 is not None)
+        wn = sorted(x for w in ws_trade.values() for x in w.warm)
+        if w0:
+            L.append(f"⚡ Làm nóng đường lệnh: lần đầu sau khi kết nối {w0[0]:.0f}–{w0[-1]:.0f}ms"
+                     + (f" · {len(wn)} lần sau: nhanh nhất {wn[0]:.0f}ms · giữa {wn[len(wn) // 2]:.0f}ms · chậm nhất {wn[-1]:.0f}ms" if wn else ""))
     if order_stat.get("rt"):
         rt = sorted(order_stat["rt"])
         L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat.get('sym') or '?')}, {datetime.fromtimestamp(order_stat.get('t') or now).strftime('%H:%M:%S')}): "

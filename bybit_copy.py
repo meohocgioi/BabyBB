@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.7"
+VERSION = "1.39.0"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.0", ["Tuỳ chọn mới trong /setting: ⚡ Gửi lệnh qua WebSocket (mặc định Tắt) — lệnh vào / đóng đi trên 1 kết nối cố định tới Bybit cho từng acc, để tốc độ đều hơn; trục trặc thì tự gửi lại bằng đường thường với cùng mã lệnh (không vào trùng)",
+                "/debug có dòng ⚡ WebSocket lệnh: số acc đã kết nối và độ trễ đo 10 giây/lần (đo cả khi tuỳ chọn đang Tắt, để so với đường thường)"]),
     ("1.38.7", ["/debug ghi chính xác: lệnh nào phải mở kết nối mới tới Bybit, thời gian từng lệnh, và Bybit trả về thông tin giữ kết nối thế nào — để tìm đúng nguyên nhân có acc vào lệnh chậm hơn",
                 "Giữ kết nối cố định 8 giây/lần (bỏ phần tự dày lên 3 giây vì không có tác dụng)"]),
     ("1.38.6", ["Sửa nguyên nhân có acc vào lệnh chậm gấp 2–3 lần (vd 257ms thay vì 93ms): Bybit tự đóng kết nối để không khoảng 20 giây nên lệnh phải mở lại kết nối. Giờ kết nối cho lệnh được giữ 8 giây/lần trên 2 đường so le (tự dày hơn nếu Bybit vẫn đóng)",
@@ -714,6 +716,177 @@ async def order_lane_loop():
         await asyncio.sleep(_route["every"] / 2)
 
 
+# ===== Gui lenh qua WebSocket Trade cua Bybit: 1 ket noi co dinh / acc, luon mo, da dang nhap san =====
+# Lenh la 1 tin nhan tren ket noi do (khong phai 1 yeu cau HTTP rieng) -> khong phu thuoc viec may chu trung gian
+# cua Bybit co san ket noi phia sau hay khong. Khong gui duoc / khong thay tra loi -> gui lai bang REST voi
+# CUNG orderLinkId (Bybit tu chan trung, khong bao gio vao 2 lenh).
+WS_TRADE = {"https://api.bybit.com": "wss://stream.bybit.com/v5/trade",
+            "https://api-testnet.bybit.com": "wss://stream-testnet.bybit.com/v5/trade"}    # Demo Trading: Bybit khong ho tro
+WS_PING_EVERY = 10
+WS_ORDER_TIMEOUT = 2.5
+WS_GATEWAY_ERR = (10016, 10019, 10403, 10404, 10429, 20006)     # loi cua cong WebSocket: lenh CHUA duoc xu ly -> di REST
+ws_trade = {}          # ten acc -> WsTrade
+ws_http = None
+
+
+def ws_on():
+    return bool(cfg.get("ws_orders"))
+
+
+class WsFail(Exception):
+    """Lenh khong di duoc qua WebSocket. sent = True: co the lenh DA toi Bybit."""
+    def __init__(self, sent):
+        super().__init__("ws")
+        self.sent = sent
+
+
+class WsTrade:
+    def __init__(self, c):
+        self.c, self.ws, self.ok, self.pending = c, None, False, {}
+        self.rt, self.err, self.since, self.ping_t = deque(maxlen=60), "", 0.0, 0.0
+        self.task = asyncio.create_task(self.run())
+
+    def ready(self):
+        return self.ok and self.ws is not None and not self.ws.closed
+
+    async def _ping(self, ws):
+        try:
+            while True:
+                await asyncio.sleep(WS_PING_EVERY)
+                self.ping_t = time.time()
+                await ws.send_str('{"op":"ping"}')
+        except Exception:
+            pass
+
+    async def run(self):
+        while True:
+            url = WS_TRADE.get(getattr(self.c, "base", None))
+            if not url or ws_http is None:
+                await asyncio.sleep(5)
+                continue
+            ws = pinger = None
+            try:
+                ws = await asyncio.wait_for(ws_http.ws_connect(url, heartbeat=None), 10)
+                exp = int(time.time() * 1000) + time_offset + 10000
+                sign = hmac.new(self.c.secret, f"GET/realtime{exp}".encode(), hashlib.sha256).hexdigest()
+                await ws.send_str(json.dumps({"op": "auth", "args": [self.c.key, exp, sign]}))
+                m = await asyncio.wait_for(ws.receive(), 10)
+                j = json.loads(m.data) if m.type == aiohttp.WSMsgType.TEXT else {}
+                if j.get("retCode") != 0:
+                    raise RuntimeError(f"đăng nhập bị từ chối: {j.get('retMsg') or m.type}")
+                self.ws, self.ok, self.since = ws, True, time.time()
+                if self.err:
+                    log(f"WebSocket lệnh {self.c.name}: đã kết nối lại")
+                self.err = ""
+                pinger = asyncio.create_task(self._ping(ws))
+                async for m in ws:
+                    if m.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    j = json.loads(m.data)
+                    if j.get("op") == "pong" or j.get("ret_msg") == "pong":
+                        if self.ping_t:
+                            self.rt.append((time.time() - self.ping_t) * 1000)
+                            self.ping_t = 0.0
+                        continue
+                    fut = self.pending.pop(j.get("reqId"), None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(j)
+                raise RuntimeError("Bybit đóng kết nối")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                msg = hide_secrets(f"{type(e).__name__}: {str(e)[:80]}")
+                if msg != self.err:
+                    log(f"WebSocket lệnh {self.c.name}: {msg} — trong lúc chờ kết nối lại, lệnh đi đường thường")
+                self.err = msg
+            finally:
+                self.ok, self.ws = False, None
+                if pinger:
+                    pinger.cancel()
+                for f in self.pending.values():
+                    if not f.done():
+                        f.set_exception(WsFail(True))
+                self.pending.clear()
+                if ws is not None:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+            await asyncio.sleep(3)
+
+    async def order(self, body):
+        """Gui 1 lenh, cho Bybit tra loi. -> dict giong REST ({retCode, retMsg, result})."""
+        if not self.ready():
+            raise WsFail(False)
+        rid = os.urandom(12).hex()
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        msg = {"reqId": rid, "header": {"X-BAPI-TIMESTAMP": str(int(time.time() * 1000) + time_offset),
+                                        "X-BAPI-RECV-WINDOW": "10000"},
+               "op": "order.create", "args": [body]}
+        try:
+            await self.ws.send_str(json.dumps(msg, separators=(",", ":")))
+        except Exception:
+            self.pending.pop(rid, None)
+            raise WsFail(True)
+        try:
+            j = await asyncio.wait_for(fut, WS_ORDER_TIMEOUT)
+        except asyncio.TimeoutError:
+            self.pending.pop(rid, None)
+            raise WsFail(True)
+        return {"retCode": j.get("retCode"), "retMsg": j.get("retMsg"), "result": j.get("data") or {}, "_ws": True}
+
+
+async def ws_order(c, body):
+    """Thu gui lenh qua WebSocket. -> (ket qua | None neu phai di REST, co_the_da_gui)."""
+    wt = ws_trade.get(c.name)
+    if not ws_on() or wt is None or wt.c is not c or not wt.ready():
+        return None, False
+    try:
+        r = await wt.order(body)
+    except WsFail as e:
+        log(f"WebSocket lệnh {c.name}: không thấy trả lời — gửi lại bằng đường thường (cùng mã lệnh, không vào trùng)")
+        return None, e.sent
+    if is_time_error(r) or r.get("retCode") in WS_GATEWAY_ERR:
+        return None, False
+    return r, False
+
+
+def is_dup(r):
+    return r.get("retCode") == 110072 or "duplicate" in str(r.get("retMsg", "")).lower()
+
+
+async def ws_trade_loop():
+    """Moi acc 1 ket noi WebSocket Trade; doi danh sach acc / API key -> mo lai."""
+    while True:
+        try:
+            cur = {c.name: c for c in clients}
+            for n in [n for n, w in ws_trade.items() if cur.get(n) is not w.c]:
+                ws_trade.pop(n).task.cancel()
+            for c in clients:
+                if c.name not in ws_trade and WS_TRADE.get(getattr(c, "base", None)):
+                    ws_trade[c.name] = WsTrade(c)
+        except Exception:
+            pass
+        await asyncio.sleep(2)
+
+
+async def verify_fill(c, symbol, side, before):
+    """Lenh mo di qua WebSocket: Bybit bao 'da nhan' -> kiem tra position co tang that khong, khong thi bao ngay."""
+    try:
+        for _ in range(3):
+            await asyncio.sleep(1.0)
+            now_q = sum(float(p["size"]) for p in await c.positions() if p["symbol"] == symbol and p["side"] == side)
+            if now_q > before * (1 + 1e-9) + 1e-12:
+                return
+        msg = (f"⚠️ {c.name}: Bybit đã nhận lệnh {side_vn(side)} {symbol} qua WebSocket nhưng position chưa tăng — "
+               "xem /status; nếu thiếu thì gõ lại lệnh. Có thể tắt WebSocket trong /setting.")
+        log(msg)
+        await notify(msg)
+    except Exception:
+        pass
+
+
 async def price_loop():
     """Lay gia tat ca hop dong moi giay de luc vao lenh khong phai hoi gia nua."""
     while True:
@@ -823,13 +996,23 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         order = {"category": "linear", "symbol": symbol, "side": side,
                  "orderType": "Market", "qty": fmt(qty),
                  "positionIdx": (1 if side == "Buy" else 2) if c.name in hedge_accs else 0}
-        n_try = [0]
+        n_try, via_ws = [0], [False]
+        q_before = sum(float(p["size"]) for p in (status.get(c.name) or {}).get("positions") or []
+                       if p["symbol"] == symbol and p["side"] == side)
+        opp = any(p["symbol"] == symbol and p["side"] != side for p in (status.get(c.name) or {}).get("positions") or [])
 
         async def create(body):
             """Gui lenh; mang chap chon -> gui lai 1 lan voi orderLinkId moi lan dat khac nhau nhung
             giu nguyen giua 2 lan gui cua CUNG mot lan dat -> Bybit tu chan trung, khong bao gio vao 2 lenh."""
             n_try[0] += 1
             body = {**body, "orderLinkId": f"bb{os.urandom(8).hex()}{n_try[0]}"}
+            t_req = time.time()
+            r, maybe = await ws_order(c, body)                 # WebSocket truoc (neu dang bat va da ket noi)
+            if r is not None:
+                order_stat.setdefault("rt", []).append((time.time() - t_req) * 1000)
+                order_stat["ws"] = order_stat.get("ws", 0) + 1
+                via_ws[0] = True
+                return r
             for k in range(2):
                 try:
                     t_req = time.time()
@@ -842,7 +1025,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                         return {"retCode": -1, "retMsg": f"mạng tới Bybit lỗi: {type(e).__name__}"}
                     await asyncio.sleep(0.15)
                     continue
-                if k and (r.get("retCode") == 110072 or "duplicate" in str(r.get("retMsg", "")).lower()):
+                if (k or maybe) and is_dup(r):
                     return {"retCode": 0, "retMsg": "OK"}       # lan gui truoc da toi Bybit va da vao lenh
                 return r
             return {"retCode": -1, "retMsg": "mạng tới Bybit lỗi"}
@@ -917,6 +1100,8 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             lev_txt = (f"x{old:g}" if old else "đòn bẩy cũ") + f" (không đổi được sang x{lev:g})"
             note = note.split(" | cả position")[0]
         asyncio.create_task(fix_tpsl(c, symbol, tp, sl, order["positionIdx"], side))
+        if via_ws[0] and not opp:
+            asyncio.create_task(verify_fill(c, symbol, side, q_before))
         val = float(qty) * price       # gia tri thuc sau khi lam tron so luong theo buoc cua san
         return f"✅ {c.name}: {side_vn(side)} {symbol} ~{val:.2f} USDT, {lev_txt}{size_note}{note}"
     except Exception as e:
@@ -1136,7 +1321,8 @@ def setting_blocks(note=None, page=None):
               r_table(["Mục", "Đang chọn"],
                       [["Hiển thị /status", B(f"{dict(VIEWS)[view]}")],
                        ["Tự cập nhật 1 giờ đầu sau khi mở lệnh", B(f"{cur}s / lần")],
-                       ["Tự cập nhật sau 1 giờ", B(f"{slow_s()}s / lần")]], [None, "right"])]
+                       ["Tự cập nhật sau 1 giờ", B(f"{slow_s()}s / lần")],
+                       ["Gửi lệnh qua WebSocket", B("Bật" if ws_on() else "Tắt")]], [None, "right"])]
     if page == "view":
         blocks.append(r_par("Chọn kiểu hiển thị bảng /status:\n" +
                             "\n".join(f"• {t}: {VIEW_DESC[k]}" for k, t in VIEWS)))
@@ -1148,8 +1334,15 @@ def setting_blocks(note=None, page=None):
     elif page == "slow":
         blocks.append(r_par("Nhịp tự sửa /status sau 1 giờ kể từ lần mở lệnh gần nhất. Chậm hơn = ít bị Telegram khoá bot hơn khi giữ lệnh lâu."))
         rows = [[{"text": ("✅ " if slow_s() == v else "") + f"{v}s", "callback_data": f"rs:{v}"} for v in SLOW_CHOICES]]
+    elif page == "ws":
+        blocks.append(r_par("Bật: lệnh vào / đóng đi trên 1 kết nối cố định tới Bybit (WebSocket), luôn mở sẵn cho từng acc — "
+                            "để tốc độ đều hơn. Kết nối trục trặc thì tool tự gửi bằng đường thường với cùng mã lệnh (không vào trùng). "
+                            "Tắt: mọi lệnh đi đường thường như trước. Demo Trading không dùng được WebSocket."))
+        rows = [[{"text": ("✅ " if ws_on() else "") + "Bật", "callback_data": "wsx:1"},
+                 {"text": ("✅ " if not ws_on() else "") + "Tắt", "callback_data": "wsx:0"}]]
     else:
-        rows = [[{"text": f"🖥 Hiển thị /status: {dict(VIEWS)[view]}", "callback_data": "st:view"}],
+        rows = [[{"text": f"⚡ Gửi lệnh qua WebSocket: {'Bật' if ws_on() else 'Tắt'}", "callback_data": "st:ws"}],
+                [{"text": f"🖥 Hiển thị /status: {dict(VIEWS)[view]}", "callback_data": "st:view"}],
                 [{"text": f"⏱ 1 giờ đầu sau khi mở lệnh: {cur}s", "callback_data": "st:rf"}],
                 [{"text": f"🐢 Sau 1 giờ: {slow_s()}s", "callback_data": "st:slow"}]]
     if page:
@@ -1895,7 +2088,7 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         cfg.setdefault("rz_new", {})[symbol] = time.time()   # khong tinh lai tu lich su (lich su la cua position cu)
     order_ack["t"] = 0.0
     order_stat.clear()
-    order_stat.update(t=time.time(), sym=symbol, rt=[], resend=0, new=0)
+    order_stat.update(t=time.time(), sym=symbol, rt=[], resend=0, new=0, ws=0)
     res = await asyncio.gather(*(open_one(c, symbol, notional, tp, sl, price, allin, side) for c in clients))
     ms = int(((order_ack["t"] or time.time()) - t0) * 1000)
     if allin:
@@ -2097,11 +2290,16 @@ async def close_one(c, pct=100, plan=None, only=None, ack=None):
 
         async def order(p, qty):
             pos_dirty[c.name] = time.time()
-            return await c.req("POST", "/v5/order/create", {
-                "category": "linear", "symbol": p["symbol"],
-                "side": "Sell" if p["side"] == "Buy" else "Buy",
-                "orderType": "Market", "qty": qty,
-                "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"})
+            body = {"category": "linear", "symbol": p["symbol"],
+                    "side": "Sell" if p["side"] == "Buy" else "Buy",
+                    "orderType": "Market", "qty": qty,
+                    "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"}
+            r, maybe = await ws_order(c, body)
+            if r is None:
+                r = await c.req("POST", "/v5/order/create", body)
+                if maybe and is_dup(r):
+                    r = {"retCode": 0, "retMsg": "OK"}
+            return r
         for p in list(plist):
             if only and p["symbol"] != only:
                 continue
@@ -3176,11 +3374,20 @@ def debug_text():
         if oth:
             L.append(f"⚡ Địa chỉ còn lại {oth[0].split('//')[-1]}: " + (f"{oth[1]:.0f}ms" if oth[1] is not None else "không tới được")
                      + (f", {oth[2]}/3 phải mở lại" if len(oth) > 2 else ""))
+    if ws_trade:
+        allrt = sorted(x for w in ws_trade.values() for x in w.rt)
+        line = (f"⚡ WebSocket lệnh ({'BẬT' if ws_on() else 'TẮT'}): {sum(1 for w in ws_trade.values() if w.ready())}/{len(clients)} acc đã kết nối")
+        if allrt:
+            slow = sum(1 for x in allrt if x > allrt[0] * 1.5 + 15)
+            line += (f" · {len(allrt)} lần đo: nhanh nhất {allrt[0]:.0f}ms · giữa {allrt[len(allrt) // 2]:.0f}ms · "
+                     f"chậm nhất {allrt[-1]:.0f}ms · {slow} lần chậm bất thường")
+        L.append(line)
     if order_stat.get("rt"):
         rt = sorted(order_stat["rt"])
-        L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat['sym'])}, {datetime.fromtimestamp(order_stat['t']).strftime('%H:%M:%S')}): "
+        L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat.get('sym') or '?')}, {datetime.fromtimestamp(order_stat.get('t') or now).strftime('%H:%M:%S')}): "
                  f"{len(rt)} lần gửi, Bybit trả lời sau {rt[0]:.0f}–{rt[-1]:.0f}ms ({' '.join(f'{x:.0f}' for x in rt)}) · "
-                 f"{order_stat.get('new', 0)} lệnh phải mở kết nối mới · phải gửi lại {order_stat.get('resend', 0)} lần")
+                 f"{order_stat.get('ws', 0)} lệnh qua WebSocket · {order_stat.get('new', 0)} lệnh phải mở kết nối mới · "
+                 f"phải gửi lại {order_stat.get('resend', 0)} lần")
     log_ = list(live.get("log") or [])[-8:]
     if log_:
         L.append("8 lần sửa tin gần nhất:")
@@ -3317,6 +3524,15 @@ async def handle_callback(cq):
                 log(f"chart /status: {type(e).__name__}: {str(e)[:100]}")
             await edit_now()                   # doi ngay tin /status dang chay
         return
+    if data in ("wsx:1", "wsx:0"):             # /setting -> gui lenh qua WebSocket
+        cfg["ws_orders"] = data == "wsx:1"; save_cfg()
+        log(f"⚙️ Gửi lệnh qua WebSocket: {'Bật' if ws_on() else 'Tắt'} (từ Telegram)")
+        asyncio.create_task(answer("Đã lưu"))
+        chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or cfg["bot_owner_id"]
+        n_ok = sum(1 for w in ws_trade.values() if w.ready())
+        note = (f"✅ Gửi lệnh qua WebSocket: Bật — {n_ok}/{len(clients)} acc đã kết nối." if ws_on()
+                else "✅ Gửi lệnh qua WebSocket: Tắt — lệnh đi đường thường.")
+        return await setting_show(chat, mid, note)
     if data.startswith("rs:"):                 # /setting -> nhip cham sau 1 gio
         try:
             v = int(data[3:])
@@ -5255,6 +5471,8 @@ async def main():
     http = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=10),
         connector=aiohttp.TCPConnector(limit=50, keepalive_timeout=60))
+    global ws_http
+    ws_http = aiohttp.ClientSession()
     for _ in range(2):
         order_lanes.append(aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10), trace_configs=[lane_trace()],
@@ -5299,6 +5517,7 @@ async def main():
     asyncio.create_task(plan_loop())
     asyncio.create_task(price_loop())
     asyncio.create_task(order_lane_loop())
+    asyncio.create_task(ws_trade_loop())
     asyncio.create_task(web_listen_loop())
     await asyncio.Event().wait()
 

@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.6"
+VERSION = "1.38.7"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.7", ["/debug ghi chính xác: lệnh nào phải mở kết nối mới tới Bybit, thời gian từng lệnh, và Bybit trả về thông tin giữ kết nối thế nào — để tìm đúng nguyên nhân có acc vào lệnh chậm hơn",
+                "Giữ kết nối cố định 8 giây/lần (bỏ phần tự dày lên 3 giây vì không có tác dụng)"]),
     ("1.38.6", ["Sửa nguyên nhân có acc vào lệnh chậm gấp 2–3 lần (vd 257ms thay vì 93ms): Bybit tự đóng kết nối để không khoảng 20 giây nên lệnh phải mở lại kết nối. Giờ kết nối cho lệnh được giữ 8 giây/lần trên 2 đường so le (tự dày hơn nếu Bybit vẫn đóng)",
                 "/debug ghi số kết nối phải mở lại ở lần đo gần nhất"]),
     ("1.38.5", ["Tool đo liên tục 2 địa chỉ chính thức của Bybit (api.bybit.com và api.bytick.com) và tự gửi lệnh qua địa chỉ nào nhanh hơn từ mạng nhà bạn; địa chỉ đó lỗi thì tự quay về mặc định. Xem trong /debug"]),
@@ -251,6 +253,17 @@ lane_busy = [False, False]   # lan dang duoc goi giu ket noi -> lenh di lan con 
 lane_t = [0.0, 0.0]          # lan gan nhat moi lan duoc goi giu ket noi
 
 
+def lane_trace():
+    """Ghi lai yeu cau nao phai MO KET NOI MOI (thay vi dung ket noi co san) — de biet lenh cham do dau."""
+    tc = aiohttp.TraceConfig()
+
+    async def created(session, ctx, params):
+        if isinstance(ctx.trace_request_ctx, dict):
+            ctx.trace_request_ctx["new"] = True
+    tc.on_connection_create_end.append(created)
+    return tc
+
+
 def order_session():
     """Session cho lenh: lan dang ranh, uu tien lan vua duoc goi giu ket noi gan nhat."""
     if len(order_lanes) < 2:
@@ -444,15 +457,19 @@ class Bybit:
         alt = fast_base if (fast and fast_base and ALT_BASE.get(self.base) == fast_base) else None
         if alt:
             url = alt + url[len(self.base):]
+        ctx = {}
         try:
-            async with sess.request(method, url, data=data, headers=headers) as r:
+            async with sess.request(method, url, data=data, headers=headers, trace_request_ctx=ctx) as r:
                 txt = await r.text()
         except Exception:
             if alt:
                 fast_base = None           # dia chi phu truc trac -> lan gui lai (cung orderLinkId) di dia chi mac dinh
             raise
         try:
-            return json.loads(txt)
+            j = json.loads(txt)
+            if fast and isinstance(j, dict):
+                j["_new"] = bool(ctx.get("new"))       # lenh nay phai mo ket noi moi?
+            return j
         except Exception:
             return {"retCode": -1, "retMsg": f"HTTP {r.status}: {txt[:150]}"}
 
@@ -616,11 +633,22 @@ async def pick_route(base, i, n):
     global fast_base
     sess = order_lanes[i]
 
+    seen = {}
+
     async def ping(b):
-        t = time.time()
-        async with sess.get(b + "/v5/market/time") as r:
+        t, ctx = time.time(), {}
+        async with sess.get(b + "/v5/market/time", trace_request_ctx=ctx) as r:
             await r.read()
-        return (time.time() - t) * 1000
+            if b == base:
+                h = r.headers
+                key = (f"HTTP/{r.version.major}.{r.version.minor} · Connection: {h.get('Connection', '—')} · "
+                       f"Keep-Alive: {h.get('Keep-Alive', '—')} · Server: {h.get('Server', '—')[:20]}")
+                seen[key] = seen.get(key, 0) + 1
+        ms = (time.time() - t) * 1000
+        if ctx.get("new"):
+            newc[b] = newc.get(b, 0) + 1
+        return ms
+    newc = {}
 
     async def burst(b, k):
         res = await asyncio.gather(*(ping(b) for _ in range(k)), return_exceptions=True)
@@ -657,13 +685,13 @@ async def pick_route(base, i, n):
     cur, oth = (m_alt, m_main) if (alt and fast_base == alt) else (m_main, m_alt)
     if not cur:
         return
-    cold = sum(1 for x in cur if x > cur[0] * 1.7 + 15)    # ket noi da bi dong, phai mo lai (cham gap 2-3 lan)
-    lane_stat.update(t=time.time(), ms=cur, cold=cold, host=alt if (alt and fast_base == alt) else base,
-                     other=(base if fast_base == alt else alt, med(oth)) if alt else None)
+    host = alt if (alt and fast_base == alt) else base
     _route["rounds"] += 1
-    if _route["rounds"] > 2 and cold and _route["every"] > 3:
-        _route["every"] = max(3, round(_route["every"] * 0.7, 1))
-        log(f"⚡ Bybit đóng kết nối chờ sớm ({cold}/{len(cur)} kết nối phải mở lại) — gọi giữ kết nối dày hơn: {_route['every']:g}s/lần")
+    hist = lane_stat.setdefault("hist", [])                # so ket noi phai mo lai o cac vong gan day
+    hist.append(newc.get(host, 0))
+    del hist[:-10]
+    lane_stat.update(t=time.time(), ms=cur, cold=newc.get(host, 0), host=host, hdr=dict(seen),
+                     other=(base if fast_base == alt else alt, med(oth), newc.get(base if fast_base == alt else alt, 0)) if alt else None)
 
 
 async def order_lane_loop():
@@ -807,6 +835,8 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                     t_req = time.time()
                     r = await c.req("POST", "/v5/order/create", body)
                     order_stat.setdefault("rt", []).append((time.time() - t_req) * 1000)
+                    if isinstance(r, dict) and r.get("_new"):
+                        order_stat["new"] = order_stat.get("new", 0) + 1
                 except (asyncio.TimeoutError, aiohttp.ClientError) as e:
                     if k:
                         return {"retCode": -1, "retMsg": f"mạng tới Bybit lỗi: {type(e).__name__}"}
@@ -1865,7 +1895,7 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         cfg.setdefault("rz_new", {})[symbol] = time.time()   # khong tinh lai tu lich su (lich su la cua position cu)
     order_ack["t"] = 0.0
     order_stat.clear()
-    order_stat.update(t=time.time(), sym=symbol, rt=[], resend=0)
+    order_stat.update(t=time.time(), sym=symbol, rt=[], resend=0, new=0)
     res = await asyncio.gather(*(open_one(c, symbol, notional, tp, sl, price, allin, side) for c in clients))
     ms = int(((order_ack["t"] or time.time()) - t0) * 1000)
     if allin:
@@ -3140,13 +3170,17 @@ def debug_text():
                  f"giữ kết nối {_route['every']:g}s/lần): nhanh nhất {m[0]:.0f}ms · "
                  f"giữa {m[len(m) // 2]:.0f}ms · chậm nhất {m[-1]:.0f}ms")
         oth = lane_stat.get("other")
+        L.append("⚡ Số kết nối phải mở lại ở 10 vòng gần nhất: " + " ".join(str(x) for x in lane_stat.get("hist") or []))
+        for k, v in (lane_stat.get("hdr") or {}).items():
+            L.append(f"⚡ Bybit trả về ×{v}: {k}")
         if oth:
             L.append(f"⚡ Địa chỉ còn lại {oth[0].split('//')[-1]}: " + (f"{oth[1]:.0f}ms" if oth[1] is not None else "không tới được")
-                     + " (tool tự dùng địa chỉ nào nhanh hơn cho lệnh)")
+                     + (f", {oth[2]}/3 phải mở lại" if len(oth) > 2 else ""))
     if order_stat.get("rt"):
         rt = sorted(order_stat["rt"])
         L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat['sym'])}, {datetime.fromtimestamp(order_stat['t']).strftime('%H:%M:%S')}): "
-                 f"{len(rt)} lần gửi, Bybit trả lời sau {rt[0]:.0f}–{rt[-1]:.0f}ms · phải gửi lại {order_stat.get('resend', 0)} lần")
+                 f"{len(rt)} lần gửi, Bybit trả lời sau {rt[0]:.0f}–{rt[-1]:.0f}ms ({' '.join(f'{x:.0f}' for x in rt)}) · "
+                 f"{order_stat.get('new', 0)} lệnh phải mở kết nối mới · phải gửi lại {order_stat.get('resend', 0)} lần")
     log_ = list(live.get("log") or [])[-8:]
     if log_:
         L.append("8 lần sửa tin gần nhất:")
@@ -5223,7 +5257,7 @@ async def main():
         connector=aiohttp.TCPConnector(limit=50, keepalive_timeout=60))
     for _ in range(2):
         order_lanes.append(aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=10), trace_configs=[lane_trace()],
             connector=aiohttp.TCPConnector(limit=40, keepalive_timeout=75)))
     tg_http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, keepalive_timeout=90))
     load_balance_log()

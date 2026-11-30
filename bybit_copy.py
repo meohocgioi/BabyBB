@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.0"
+VERSION = "1.39.1"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.1", ["Lệnh đầu tiên của 1 coin không còn chậm ~450ms: ở /lev auto và Cross Margin, tool không đổi đòn bẩy cùng lúc với lệnh nữa (việc đổi đòn bẩy làm Bybit xử lý lệnh chậm hẳn). Đòn bẩy trên sàn đã đủ thì giữ nguyên; chỉ đổi khi Bybit báo thiếu ký quỹ, hoặc khi bạn đặt /lev cố định",
+                "Tool nhớ đòn bẩy của từng coin qua các lần khởi động lại"]),
     ("1.39.0", ["Tuỳ chọn mới trong /setting: ⚡ Gửi lệnh qua WebSocket (mặc định Tắt) — lệnh vào / đóng đi trên 1 kết nối cố định tới Bybit cho từng acc, để tốc độ đều hơn; trục trặc thì tự gửi lại bằng đường thường với cùng mã lệnh (không vào trùng)",
                 "/debug có dòng ⚡ WebSocket lệnh: số acc đã kết nối và độ trễ đo 10 giây/lần (đo cả khi tuỳ chọn đang Tắt, để so với đường thường)"]),
     ("1.38.7", ["/debug ghi chính xác: lệnh nào phải mở kết nối mới tới Bybit, thời gian từng lệnh, và Bybit trả về thông tin giữ kết nối thế nào — để tìm đúng nguyên nhân có acc vào lệnh chậm hơn",
@@ -278,6 +280,7 @@ lane_stat = {}         # do toc do mang toi Bybit (lan giu ket noi 20 giay/lan):
 order_stat = {}        # lan vao lenh gan nhat: {"t", "sym", "rt": [ms tung lan gui], "resend": so lan phai gui lai}
 ALT_BASE = {"https://api.bybit.com": "https://api.bytick.com"}   # 2 dia chi chinh thuc cua Bybit (cung 1 he thong)
 fast_base = None       # dia chi dang dung cho lenh neu NHANH HON dia chi mac dinh (tu do, tu chon) — None = mac dinh
+margin_mode = {}       # ten acc -> REGULAR_MARGIN (cross) / ISOLATED_MARGIN / PORTFOLIO_MARGIN
 hedge_accs = set()     # acc dang o hedge mode (positionIdx 1/2) -> lan sau gui dung ngay tu dau
 time_offset = 0        # ms lech gio so voi Bybit
 seen_msgs = deque(maxlen=200)
@@ -328,6 +331,12 @@ def load_cfg():
         save_cfg()
     for k in ("wsot_init", "wsot_cal", "wsot_team"):       # WSOT 2026 da ket thuc (1.38.0)
         cfg.pop(k, None)
+    for k, v in (cfg.get("lev_known") or {}).items():      # don bay da biet tu cac lan chay truoc
+        try:
+            n_, sym_ = k.split("|", 1)
+            lev_cache[(n_, sym_)] = float(v)
+        except Exception:
+            pass
     had = [cfg.pop(k, None) for k in ("main_key", "main_secret")]
     if any(x is not None for x in had):    # ban 1.23.0 co the da luu API key tai khoan chinh -> xoa han
         save_cfg()
@@ -610,6 +619,32 @@ async def resolve_symbol(coin):
 # ----------------------------------------------------------------------------
 # Vao lenh
 # ----------------------------------------------------------------------------
+def lev_know(name, symbol, lev):
+    """Ghi nho don bay dang dat tren Bybit (luu ca vao config de khoi dong lai van biet)."""
+    lev = float(lev)
+    if lev_cache.get((name, symbol)) != lev:
+        lev_cache[(name, symbol)] = lev
+        cfg.setdefault("lev_known", {})[f"{name}|{symbol}"] = lev
+        try:
+            save_cfg()
+        except Exception:
+            pass
+
+
+async def margin_mode_loop():
+    """Che do ky quy cua tung acc (Cross / Isolated) — de biet co can ep dung muc don bay hay khong."""
+    while True:
+        for c in list(clients):
+            try:
+                r = await c.req("GET", "/v5/account/info")
+                m = (r.get("result") or {}).get("marginMode")
+                if m:
+                    margin_mode[c.name] = str(m)
+            except Exception:
+                pass
+        await asyncio.sleep(600 if clients and all(c.name in margin_mode for c in clients) else 15)
+
+
 async def set_lev(c, symbol, lev):
     """Dat don bay; tra ve None neu ok, nguoc lai tra ve thong bao loi."""
     try:
@@ -617,7 +652,7 @@ async def set_lev(c, symbol, lev):
                         {"category": "linear", "symbol": symbol,
                          "buyLeverage": f"{lev:g}", "sellLeverage": f"{lev:g}"})
         if r.get("retCode") in (0, 110043):
-            lev_cache[(c.name, symbol)] = float(lev)
+            lev_know(c.name, symbol, lev)
             return None
         return str(r.get("retMsg"))
     except Exception as e:
@@ -924,6 +959,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
     """allin = None: lenh co size. allin = ("lev", so) hoac ("max",): all-in toan bo so du."""
     ins = instruments[symbol]
     size_note, lev_first = "", False           # ghi chu giam size (chi 1 cau) · phai doi don bay TRUOC khi gui lenh
+    ex, fixed_lev = None, False
     try:
         if allin:
             st = status.get(c.name) or {}      # so du duoc cap nhat moi 3 giay
@@ -947,6 +983,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             note = ""
             size_note = "" if real >= notional - 0.01 else f" (giảm size còn {real:.0f} USDT vì max đòn bẩy x{lev})"
             st = allin_setting()       # /lev da dat -> dung muc do (tu nang neu khong du ky quy cho size)
+            fixed_lev = bool(st)
             if st:
                 want = ins["maxlev"] if st[0] == "max" else min(st[1], ins["maxlev"])
                 lev = max(lev, int(want) if want == int(want) else want)
@@ -983,8 +1020,17 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                         lev_first = True           # lenh tinh theo don bay moi: gui truoc khi doi chac chan bi tu choi
         # Dat don bay SONG SONG voi lenh (khong cho) -> tiet kiem 1 luot di-ve toi Bybit.
         # Neu da biet don bay dang dung thi bo qua luon.
-        lev_task, pre_err = None, None
-        if lev_cache.get((c.name, symbol)) != float(lev):
+        lev_task, pre_err, lazy = None, None, False
+        known = lev_cache.get((c.name, symbol))
+        cross = margin_mode.get(c.name) in ("REGULAR_MARGIN", "PORTFOLIO_MARGIN")
+        if not allin and not fixed_lev and ex is None and cross and (known is None or known >= float(lev)):
+            # /lev auto + Cross Margin + chua co position: don bay khong doi gia thanh ly, chi can DU de mo size.
+            # Doi don bay cung luc voi lenh lam lenh cham han (Bybit xu ly lan luot tung yeu cau cua 1 acc) ->
+            # da biet don bay tren san du dung thi giu nguyen; chua biet thi gui lenh luon, Bybit bao thieu ky quy moi doi.
+            lazy = known is None
+            if known is not None:
+                lev = int(known) if known == int(known) else known
+        elif known != float(lev):
             if lev_first:
                 pre_err = await set_lev(c, symbol, lev)
             else:
@@ -1062,6 +1108,12 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         while r.get("retCode") != 0 and short_margin(r) and tries < 4:
             tries += 1
             mx = int(ins["maxlev"]) if ins["maxlev"] == int(ins["maxlev"]) else ins["maxlev"]
+            if lazy:                           # don bay dang dat tren san thap hon muc can -> dat dung muc can, gui lai
+                lazy = False
+                lev_err = await set_lev(c, symbol, lev)
+                if not lev_err:
+                    r = await place()
+                    continue
             if not allin and lev < mx and not lev_err:
                 err = await set_lev(c, symbol, mx)
                 if not err:
@@ -1093,7 +1145,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             t_ack = time.time()        # phai gui lai -> tinh theo lan gui cuoi
             order_stat["resend"] = order_stat.get("resend", 0) + n_try[0] - 1
         order_ack["t"] = max(order_ack["t"], t_ack)
-        lev_txt = f"x{lev:g}"
+        lev_txt = "" if lazy else f"x{lev:g}"       # lazy: vao o don bay dang co san tren Bybit (xem o /status)
         if lev_err:                    # lenh da vao o don bay dang co san tren Bybit
             old = lev_cache.get((c.name, symbol))
             log(f"{c.name}: không đổi được đòn bẩy {symbol} sang x{lev:g} ({lev_err}) — lệnh vào ở đòn bẩy cũ")
@@ -1103,7 +1155,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         if via_ws[0] and not opp:
             asyncio.create_task(verify_fill(c, symbol, side, q_before))
         val = float(qty) * price       # gia tri thuc sau khi lam tron so luong theo buoc cua san
-        return f"✅ {c.name}: {side_vn(side)} {symbol} ~{val:.2f} USDT, {lev_txt}{size_note}{note}"
+        return f"✅ {c.name}: {side_vn(side)} {symbol} ~{val:.2f} USDT{', ' + lev_txt if lev_txt else ''}{size_note}{note}"
     except Exception as e:
         return f"❌ {c.name}: {e}"
 
@@ -2848,7 +2900,7 @@ async def refresh_one(c):
                           "equity": getattr(c, "equity", None)}
         for p in pos:
             try:
-                lev_cache[(c.name, p["symbol"])] = float(p["lev"])
+                lev_know(c.name, p["symbol"], p["lev"])
             except Exception:
                 pass
     except Exception as e:
@@ -5518,6 +5570,7 @@ async def main():
     asyncio.create_task(price_loop())
     asyncio.create_task(order_lane_loop())
     asyncio.create_task(ws_trade_loop())
+    asyncio.create_task(margin_mode_loop())
     asyncio.create_task(web_listen_loop())
     await asyncio.Event().wait()
 

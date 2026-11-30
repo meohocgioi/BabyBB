@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.0"
+VERSION = "1.38.1"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.1", ["Mua thêm vào position đang có mà phải nâng đòn bẩy: tính size có trừ sẵn phí và dự phòng, đổi đòn bẩy trước rồi mới gửi lệnh — lệnh qua ngay lần đầu, nhanh hơn (trước đây bị Bybit từ chối rồi mới tính lại)",
+                "Tin báo vào lệnh gọn hơn: chỉ còn 1 câu giảm size; không đổi được đòn bẩy thì ghi ngắn và không hiện sai mức đòn bẩy"]),
     ("1.38.0", ["Bỏ nút 🏆 WSOT trong /per (sự kiện WSOT 2026 đã kết thúc)",
                 "Biểu đồ tài khoản trong /per tính lại từ đầu: bắt đầu từ 10 phút trước lệnh BLESS gần nhất, bỏ toàn bộ dữ liệu cũ"]),
     ("1.37.4", ["Bảo mật: log không còn in token bot Telegram / API key khi mạng lỗi (trước đây lỗi ConnectionTimeout in cả link có token)"]),
@@ -595,6 +597,7 @@ async def get_price(symbol):
 async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
     """allin = None: lenh co size. allin = ("lev", so) hoac ("max",): all-in toan bo so du."""
     ins = instruments[symbol]
+    size_note, lev_first = "", False           # ghi chu giam size (chi 1 cau) · phai doi don bay TRUOC khi gui lenh
     try:
         if allin:
             st = status.get(c.name) or {}      # so du duoc cap nhat moi 3 giay
@@ -615,7 +618,8 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             lev, real = calc_leverage(notional, avail, ins["maxlev"])
             if lev is None:
                 return f"❌ {c.name}: số dư = 0"
-            note = "" if real >= notional - 0.01 else f" (giảm size còn {real:.0f} USDT vì max đòn bẩy x{lev})"
+            note = ""
+            size_note = "" if real >= notional - 0.01 else f" (giảm size còn {real:.0f} USDT vì max đòn bẩy x{lev})"
             st = allin_setting()       # /lev da dat -> dung muc do (tu nang neu khong du ky quy cho size)
             if st:
                 want = ins["maxlev"] if st[0] == "max" else min(st[1], ins["maxlev"])
@@ -629,22 +633,36 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 except (TypeError, ValueError):
                     cur = lev_cache.get((c.name, symbol)) or 1.0
                 if ex["side"] != side:             # lenh nguoc chieu = giam/dao position: giu nguyen don bay
-                    lev, real, note = cur, notional, ""
+                    lev, real, note, size_note = cur, notional, "", ""
                 else:
                     ex_val = float(ex["size"]) * ex["avg"]
                     room = avail * SAFETY + ex_val / cur          # ky quy co the dung cho ca position
                     need = math.ceil((ex_val + notional) / room) if room > 0 else ins["maxlev"]
                     lev = max(cur, min(max(need, 1), ins["maxlev"]))
+
+                    def cap(lv):
+                        """Size them toi da o don bay lv: ky quy ca position + phi mo/dong phan them phai nam trong
+                        so du (kha dung + ky quy phan cu duoc giai phong khi nang don bay), co chua 5% du phong
+                        -> lenh qua ngay lan gui dau, khong bi Bybit tu choi roi phai tinh lai."""
+                        total = avail + ex_val / cur
+                        return max(0.0, (total * SAFETY - ex_val / lv) / (1 / lv + FEE_RESERVE))
+                    while cap(lev) < notional - 0.01 and lev < ins["maxlev"]:
+                        lev = min(math.floor(lev) + 1, ins["maxlev"])
                     lev = int(lev) if lev == int(lev) else lev
-                    real = min(notional, max(0.0, room * lev - ex_val))
-                    note = "" if real >= notional - 0.01 else f" (giảm size còn {real:.0f} USDT vì max đòn bẩy x{lev:g})"
+                    real = min(notional, cap(lev))
+                    size_note = "" if real >= notional - 0.01 else f" (giảm size còn {real:.0f} USDT — tối đa với số dư ở x{lev:g})"
+                    note = ""
                     if lev != cur:
-                        note += f" | cả position đổi x{cur:g} → x{lev:g}"
+                        note = f" | cả position x{cur:g} → x{lev:g}"
+                        lev_first = True           # lenh tinh theo don bay moi: gui truoc khi doi chac chan bi tu choi
         # Dat don bay SONG SONG voi lenh (khong cho) -> tiet kiem 1 luot di-ve toi Bybit.
         # Neu da biet don bay dang dung thi bo qua luon.
-        lev_task = None
+        lev_task, pre_err = None, None
         if lev_cache.get((c.name, symbol)) != float(lev):
-            lev_task = asyncio.create_task(set_lev(c, symbol, lev))
+            if lev_first:
+                pre_err = await set_lev(c, symbol, lev)
+            else:
+                lev_task = asyncio.create_task(set_lev(c, symbol, lev))
         qty = min(floor_step(D(real) / D(price), ins["step"]), ins["maxmkt"])
         if qty < ins["min"]:
             return f"❌ {c.name}: size quá nhỏ (min ≈ {min_usdt(symbol, price):g} USDT)"
@@ -689,7 +707,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             return r
 
         r = await place()
-        lev_err = None
+        lev_err = pre_err
         if lev_task:
             lev_err = await lev_task
             lev_task = None
@@ -723,18 +741,19 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             order["qty"] = fmt(qty)
             r = await place()
         if r.get("retCode") == 0 and real < want0 - 0.01:
-            note += f" (thiếu ký quỹ → giảm size còn {float(qty) * price:.0f} USDT)"
+            size_note = f" (giảm size còn {float(qty) * price:.0f} USDT vì thiếu ký quỹ)"
         if r.get("retCode") != 0:
             extra = f" | đặt đòn bẩy x{lev:g} lỗi: {lev_err}" if lev_err else ""
             return f"❌ {c.name}: vào lệnh lỗi: {r.get('retMsg')}{extra}"
-        if lev_err:
+        lev_txt = f"x{lev:g}"
+        if lev_err:                    # lenh da vao o don bay dang co san tren Bybit
             old = lev_cache.get((c.name, symbol))
-            note += f" ⚠️ không đổi được đòn bẩy sang x{lev:g} ({lev_err}) — lệnh vào ở đòn bẩy cũ"
-            if old:
-                lev = old
+            log(f"{c.name}: không đổi được đòn bẩy {symbol} sang x{lev:g} ({lev_err}) — lệnh vào ở đòn bẩy cũ")
+            lev_txt = (f"x{old:g}" if old else "đòn bẩy cũ") + f" (không đổi được sang x{lev:g})"
+            note = note.split(" | cả position")[0]
         asyncio.create_task(fix_tpsl(c, symbol, tp, sl, order["positionIdx"], side))
         val = float(qty) * price       # gia tri thuc sau khi lam tron so luong theo buoc cua san
-        return f"✅ {c.name}: {side_vn(side)} {symbol} ~{val:.2f} USDT, x{lev:g}{note}"
+        return f"✅ {c.name}: {side_vn(side)} {symbol} ~{val:.2f} USDT, {lev_txt}{size_note}{note}"
     except Exception as e:
         return f"❌ {c.name}: {e}"
 

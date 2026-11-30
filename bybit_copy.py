@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.38.3"
+VERSION = "1.38.4"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.38.4", ["/debug có thêm 2 dòng ⚡: tốc độ mạng từ máy tới Bybit (đo 20 giây/lần) và thời gian Bybit trả lời từng lệnh của lần vào lệnh gần nhất — để biết lệnh chậm do mạng hay do sàn",
+                "Acc đang ở hedge mode: tool nhớ và gửi đúng ngay từ lần đầu (không mất 1 lượt gửi thử)"]),
     ("1.38.3", ["Đóng lệnh nhanh hơn: gửi lệnh đóng ngay theo số liệu position tool đang nhớ (cập nhật 3 giây/lần), không hỏi lại Bybit trước — còn 1 lượt gửi thay vì 2; Bybit từ chối thì tool tự hỏi lại và gửi lại",
                 "Tin báo đóng lệnh có số ms (lúc Bybit nhận xong lệnh đóng cuối cùng); bấm 10–70% có 1 dòng báo kết quả"]),
     ("1.38.2", ["Vào lệnh nhanh và đều hơn: lệnh và đổi đòn bẩy đi trên đường kết nối riêng tới Bybit luôn mở sẵn (không còn lúc chậm vì phải mở kết nối mới); không hỏi lại giá trước khi vào lệnh nếu giá mới cập nhật trong 8 giây",
@@ -244,6 +246,9 @@ http = None            # aiohttp.ClientSession
 order_http = None      # session RIENG cho lenh vao / doi don bay: ket noi toi Bybit luon mo san (khong cho bat tay TLS)
 FAST_PATHS = ("/v5/order/create", "/v5/position/set-leverage")
 order_ack = {"t": 0.0}  # luc Bybit nhan lenh cuoi cung cua lan vao lenh gan nhat
+lane_stat = {}         # do toc do mang toi Bybit (lan giu ket noi 20 giay/lan): {"t", "ms": [...]}
+order_stat = {}        # lan vao lenh gan nhat: {"t", "sym", "rt": [ms tung lan gui], "resend": so lan phai gui lai}
+hedge_accs = set()     # acc dang o hedge mode (positionIdx 1/2) -> lan sau gui dung ngay tu dau
 time_offset = 0        # ms lech gio so voi Bybit
 seen_msgs = deque(maxlen=200)
 prices = {"t": 0.0, "map": {}}   # gia moi nhat cua tat ca hop dong (cap nhat moi giay)
@@ -586,9 +591,14 @@ async def order_lane_loop():
                 base = ENVS.get(cfg["env"], ENVS["mainnet"])
 
                 async def ping():
+                    t = time.time()
                     async with order_http.get(base + "/v5/market/time") as r:
                         await r.read()
-                await asyncio.gather(*(ping() for _ in range(2 * len(clients) + 2)), return_exceptions=True)
+                    return (time.time() - t) * 1000
+                res = await asyncio.gather(*(ping() for _ in range(2 * len(clients) + 2)), return_exceptions=True)
+                ms = sorted(x for x in res if isinstance(x, float))
+                if ms:
+                    lane_stat.update(t=time.time(), ms=ms)
         except Exception:
             pass
         await asyncio.sleep(ORDER_WARM_EVERY)
@@ -701,7 +711,8 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             return f"❌ {c.name}: size quá nhỏ (min ≈ {min_usdt(symbol, price):g} USDT)"
         d = 1 if side == "Buy" else -1     # Long: TP tren, SL duoi. Short: nguoc lai
         order = {"category": "linear", "symbol": symbol, "side": side,
-                 "orderType": "Market", "qty": fmt(qty), "positionIdx": 0}
+                 "orderType": "Market", "qty": fmt(qty),
+                 "positionIdx": (1 if side == "Buy" else 2) if c.name in hedge_accs else 0}
         n_try = [0]
 
         async def create(body):
@@ -711,7 +722,9 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             body = {**body, "orderLinkId": f"bb{os.urandom(8).hex()}{n_try[0]}"}
             for k in range(2):
                 try:
+                    t_req = time.time()
                     r = await c.req("POST", "/v5/order/create", body)
+                    order_stat.setdefault("rt", []).append((time.time() - t_req) * 1000)
                 except (asyncio.TimeoutError, aiohttp.ClientError) as e:
                     if k:
                         return {"retCode": -1, "retMsg": f"mạng tới Bybit lỗi: {type(e).__name__}"}
@@ -733,6 +746,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             r = await create({**order, **tpsl})
             if r.get("retCode") != 0 and "position idx" in str(r.get("retMsg", "")).lower():
                 order["positionIdx"] = 1 if side == "Buy" else 2   # tai khoan dang o hedge mode
+                hedge_accs.add(c.name)
                 r = await create({**order, **tpsl})
             if r.get("retCode") != 0 and tpsl and lev_task is None and not short_margin(r):
                 # TP/SL bi tu choi (gia chay qua nhanh) -> vao lenh truoc, dat TP/SL sau
@@ -782,6 +796,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             return f"❌ {c.name}: vào lệnh lỗi: {r.get('retMsg')}{extra}"
         if tries or n_try[0] > 1:
             t_ack = time.time()        # phai gui lai -> tinh theo lan gui cuoi
+            order_stat["resend"] = order_stat.get("resend", 0) + n_try[0] - 1
         order_ack["t"] = max(order_ack["t"], t_ack)
         lev_txt = f"x{lev:g}"
         if lev_err:                    # lenh da vao o don bay dang co san tren Bybit
@@ -1767,6 +1782,8 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
             log(f"Realized {coin_of(symbol)}: xoá số của position cũ (đã đóng) — position mới tính từ 0")
         cfg.setdefault("rz_new", {})[symbol] = time.time()   # khong tinh lai tu lich su (lich su la cua position cu)
     order_ack["t"] = 0.0
+    order_stat.clear()
+    order_stat.update(t=time.time(), sym=symbol, rt=[], resend=0)
     res = await asyncio.gather(*(open_one(c, symbol, notional, tp, sl, price, allin, side) for c in clients))
     ms = int(((order_ack["t"] or time.time()) - t0) * 1000)
     if allin:
@@ -3034,6 +3051,14 @@ def debug_text():
          f"Ảnh tạm ẩn: {max(0, live.get('photo_off_until', 0) - now):.0f}s (lỗi ảnh liên tiếp: {live.get('photo_fail', 0)})",
          f"Đang vào/đóng lệnh (busy): {busy['n']}",
          "Số liệu Bybit: " + ", ".join(f"{c.name} {now - (status.get(c.name) or {}).get('t', 0):.0f}s" for c in clients)]
+    if lane_stat.get("ms"):
+        m = lane_stat["ms"]
+        L.append(f"⚡ Mạng tới Bybit ({now - lane_stat['t']:.0f}s trước, {len(m)} kết nối): nhanh nhất {m[0]:.0f}ms · "
+                 f"giữa {m[len(m) // 2]:.0f}ms · chậm nhất {m[-1]:.0f}ms")
+    if order_stat.get("rt"):
+        rt = sorted(order_stat["rt"])
+        L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat['sym'])}, {datetime.fromtimestamp(order_stat['t']).strftime('%H:%M:%S')}): "
+                 f"{len(rt)} lần gửi, Bybit trả lời sau {rt[0]:.0f}–{rt[-1]:.0f}ms · phải gửi lại {order_stat.get('resend', 0)} lần")
     log_ = list(live.get("log") or [])[-8:]
     if log_:
         L.append("8 lần sửa tin gần nhất:")

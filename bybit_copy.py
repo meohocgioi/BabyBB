@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.2"
+VERSION = "1.39.3"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.3", ["Làm nóng thêm riêng đường lệnh vào của từng kết nối WebSocket (bằng 1 lệnh thử chắc chắn bị sàn từ chối: nhỏ hơn mức tối thiểu, chỉ-giảm, giá 1 USDT) để lệnh đầu tiên sau khi khởi động / kết nối lại cũng nhanh như các lệnh sau",
+                "/debug ghi thời gian các lần làm nóng lệnh vào và số lần WebSocket phải kết nối lại"]),
     ("1.39.2", ["Lệnh đầu tiên qua WebSocket không còn chậm ~450ms: ngay khi kết nối, tool tự \"làm nóng\" đường lệnh của từng acc bằng 1 yêu cầu huỷ một lệnh không tồn tại (vô hại), lặp lại 45 giây/lần; /debug ghi thời gian các lần làm nóng",
                 "Edit TP / Edit SL nhanh hơn: không hỏi lại position trước khi đặt, và đi trên đường kết nối mở sẵn (cùng với Custom TP-SL, Trailing, Template)"]),
     ("1.39.1", ["Lệnh đầu tiên của 1 coin không còn chậm ~450ms: ở /lev auto và Cross Margin, tool không đổi đòn bẩy cùng lúc với lệnh nữa (việc đổi đòn bẩy làm Bybit xử lý lệnh chậm hẳn). Đòn bẩy trên sàn đã đủ thì giữ nguyên; chỉ đổi khi Bybit báo thiếu ký quỹ, hoặc khi bạn đặt /lev cố định",
@@ -782,7 +784,9 @@ class WsTrade:
     def __init__(self, c):
         self.c, self.ws, self.ok, self.pending = c, None, False, {}
         self.rt, self.err, self.since, self.ping_t = deque(maxlen=60), "", 0.0, 0.0
-        self.warm0, self.warm = None, deque(maxlen=40)     # thoi gian lan lam nong dau tien / cac lan sau
+        self.warm0, self.warm = None, deque(maxlen=40)     # thoi gian lan lam nong dau tien / cac lan sau (yeu cau huy)
+        self.warmc0, self.warmc = None, deque(maxlen=40)   # nhu tren, cho duong LENH VAO (lenh thu bi tu choi)
+        self.warm_create, self.reconn = True, -1           # reconn: so lan phai ket noi lai tu khi chay
         self.task = asyncio.create_task(self.run())
 
     def ready(self):
@@ -806,11 +810,41 @@ class WsTrade:
                         self.warm.append(ms)
                 except WsFail:
                     pass
+                await self._warm_create(first)
                 if first:
                     first, self.ok, self.since = False, True, time.time()
                 await asyncio.sleep(WS_WARM_EVERY)
         except Exception:
             pass
+
+    async def _warm_create(self, first):
+        """Lam nong rieng duong LENH VAO bang 1 lenh thu CHAC CHAN bi tu choi: so luong nho hon muc toi thieu cua san,
+        lai la lenh chi-giam (reduce-only), Limit PostOnly o gia 1 USDT -> khong the khop, khong tao position.
+        Neu Bybit bat ngo nhan lenh thu -> huy ngay va thoi khong lam nong kieu nay nua."""
+        if not self.warm_create:
+            return
+        link = "bbwarm" + os.urandom(6).hex()
+        t = time.time()
+        try:
+            r = await self._call("order.create", {
+                "category": "linear", "symbol": "BTCUSDT", "side": "Buy", "orderType": "Limit", "price": "1",
+                "qty": "0.000001", "timeInForce": "PostOnly", "reduceOnly": True, "positionIdx": 0,
+                "orderLinkId": link}, 4)
+        except WsFail:
+            return
+        ms = (time.time() - t) * 1000
+        if r.get("retCode") == 0:
+            self.warm_create = False
+            log(f"⚠️ WebSocket {self.c.name}: Bybit nhận lệnh thử làm nóng (không mong đợi) — đã huỷ lệnh thử và tắt kiểu làm nóng này")
+            try:
+                await self._call("order.cancel", {"category": "linear", "symbol": "BTCUSDT", "orderLinkId": link}, 4)
+            except WsFail:
+                pass
+            return
+        if first:
+            self.warmc0 = ms
+        else:
+            self.warmc.append(ms)
 
     async def _ping(self, ws):
         try:
@@ -838,6 +872,7 @@ class WsTrade:
                 if j.get("retCode") != 0:
                     raise RuntimeError(f"đăng nhập bị từ chối: {j.get('retMsg') or m.type}")
                 self.ws = ws                       # self.ok bat len sau khi lam nong xong (trong _warm)
+                self.reconn += 1
                 if self.err:
                     log(f"WebSocket lệnh {self.c.name}: đã kết nối lại")
                 self.err = ""
@@ -3474,6 +3509,12 @@ def debug_text():
         if w0:
             L.append(f"⚡ Làm nóng đường lệnh: lần đầu sau khi kết nối {w0[0]:.0f}–{w0[-1]:.0f}ms"
                      + (f" · {len(wn)} lần sau: nhanh nhất {wn[0]:.0f}ms · giữa {wn[len(wn) // 2]:.0f}ms · chậm nhất {wn[-1]:.0f}ms" if wn else ""))
+        c0 = sorted(w.warmc0 for w in ws_trade.values() if w.warmc0 is not None)
+        cn = sorted(x for w in ws_trade.values() for x in w.warmc)
+        if c0:
+            L.append(f"⚡ Làm nóng lệnh vào (lệnh thử bị từ chối): lần đầu {c0[0]:.0f}–{c0[-1]:.0f}ms"
+                     + (f" · {len(cn)} lần sau: nhanh nhất {cn[0]:.0f}ms · giữa {cn[len(cn) // 2]:.0f}ms · chậm nhất {cn[-1]:.0f}ms" if cn else ""))
+        L.append("⚡ WebSocket phải kết nối lại từ khi chạy: " + ", ".join(f"{n} {max(0, w.reconn)}" for n, w in ws_trade.items()))
     if order_stat.get("rt"):
         rt = sorted(order_stat["rt"])
         L.append(f"⚡ Lệnh vào gần nhất ({coin_of(order_stat.get('sym') or '?')}, {datetime.fromtimestamp(order_stat.get('t') or now).strftime('%H:%M:%S')}): "

@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.4"
+VERSION = "1.39.5"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.5", ["/setting → ⏱ 1 giờ đầu sau khi mở lệnh: thêm lựa chọn 1s/lần (khi chọn, tool cũng lấy số liệu Bybit mỗi giây). Lưu ý 1s sát mức Telegram cho phép nên dễ bị giới hạn hơn 3s",
+                "Khi Telegram giới hạn tốc độ sửa tin và tool phải sửa chậm lại, dòng Last Update ghi rõ lý do và giờ hết hạn, ví dụ: 15s/lần (Telegram giới hạn tới 09:10)"]),
     ("1.39.4", ["Thêm 1 lớp dự phòng khi gửi lệnh: nếu WebSocket không dùng được và địa chỉ chính của Bybit (api.bybit.com) cũng lỗi mạng 2 lần, tool gửi lệnh qua địa chỉ chính thức thứ hai của Bybit (api.bytick.com). Mọi lần gửi lại dùng cùng một mã lệnh nên không bao giờ vào trùng",
                 "Đóng lệnh (Close Order, /close) giờ cũng có đủ các lớp gửi lại này — trước đây đường thường chỉ thử 1 lần"]),
     ("1.39.3", ["Làm nóng thêm riêng đường lệnh vào của từng kết nối WebSocket (bằng 1 lệnh thử chắc chắn bị sàn từ chối: nhỏ hơn mức tối thiểu, chỉ-giảm, giá 1 USDT) để lệnh đầu tiên sau khi khởi động / kết nối lại cũng nhanh như các lệnh sau",
@@ -1468,7 +1470,9 @@ def setting_blocks(note=None, page=None):
         rows = [[{"text": ("✅ " if view == k else "") + f"{t} — {VIEW_DESC[k]}", "callback_data": f"v:{k}"}] for k, t in VIEWS]
     elif page == "rf":
         blocks.append(r_par("Nhịp tự sửa /status (Bar, chart 1m) trong 1 giờ đầu sau khi mở lệnh thành công (/buy, /sell…). "
-                            "Sau 1 giờ tự chuyển sang nhịp chậm; không còn position thì không tự sửa."))
+                            "Sau 1 giờ tự chuyển sang nhịp chậm; không còn position thì không tự sửa.\n"
+                            "⚠️ 1s sát mức Telegram cho phép: khi Telegram giới hạn, tin đứng yên một lúc rồi tool tự sửa chậm lại "
+                            "(15s trở lên) trong 1 tiếng — dòng Last Update sẽ ghi rõ. Ảnh (1m, Bar v1) vẽ lại nhanh nhất 3s/lần."))
         rows = [[{"text": ("✅ " if cur == v else "") + f"{v}s", "callback_data": f"rf:{v}"} for v in REFRESH_CHOICES]]
     elif page == "slow":
         blocks.append(r_par("Nhịp tự sửa /status sau 1 giờ kể từ lần mở lệnh gần nhất. Chậm hơn = ít bị Telegram khoá bot hơn khi giữ lệnh lâu."))
@@ -2996,12 +3000,12 @@ async def refresh_one(c):
 
 async def status_loop():
     one = refresh_one
-    n = 0
+    t_sync = t_ins = time.time()
     while True:
+        t_loop = time.time()
         try:
             if clients:
                 await asyncio.gather(*(one(c) for c in clients))
-            n += 1
             if clients and not busy["n"] and (cfg.get("realized") or {}).get("n") and not has_pos() \
                     and all((status.get(c.name) or {}).get("t", 0) > time.time() - 10 and
                             not (status.get(c.name) or {}).get("error") for c in clients):
@@ -3013,13 +3017,15 @@ async def status_loop():
             if clients:
                 tpsl_snap()
             record_balance()
-            if n % 20 == 0:    # ~1 phut: dong ho may co the bi Windows chinh lai bat cu luc nao
+            if time.time() - t_sync > 60:     # ~1 phut: dong ho may co the bi Windows chinh lai bat cu luc nao
+                t_sync = time.time()
                 await sync_time()
-            if n % 200 == 0:   # ~10 phut
+            if time.time() - t_ins > 600:     # ~10 phut
+                t_ins = time.time()
                 await load_instruments()
         except Exception as e:
             log(f"status loop: {e}")
-        await asyncio.sleep(3)
+        await asyncio.sleep(3 if status_every() == 3 else max(0.2, 1 - (time.time() - t_loop)))
 
 
 # ----------------------------------------------------------------------------
@@ -3875,7 +3881,7 @@ async def handle_callback(cq):
         live_refresh_now()
         send(live["chat"] or cfg["bot_owner_id"], "✂️ " + msg)
 
-REFRESH_CHOICES = (3, 5, 10)
+REFRESH_CHOICES = (1, 3, 5, 10)
 SLOW_CHOICES = (10, 30, 60)
 FAST_FOR = 3600            # sua nhanh trong 1 gio sau lan mo lenh gan nhat
 
@@ -3917,16 +3923,33 @@ def live_every():
     (sua tin lien tuc ca ngay de bi Telegram khoa bot hang gio)."""
     if not has_pos():
         return None                            # khong co position -> khong tu sua (chi sua khi so lieu doi)
-    fast = time.time() - float(cfg.get("live_opened") or 0) < FAST_FOR
-    base = refresh_s() if fast else slow_s()
+    base = live_base()
     if time.time() < live.get("every_until", 0):
         base = max(base, live.get("every", base))
     return base
 
 
+def live_base():
+    """Nhip theo /setting: nhip nhanh trong 1 gio sau lan mo lenh gan nhat, sau do nhip cham."""
+    fast = time.time() - float(cfg.get("live_opened") or 0) < FAST_FOR
+    return refresh_s() if fast else slow_s()
+
+
+def live_limited():
+    """Dang phai sua cham hon cai dat vi Telegram vua gioi han toc do sua tin (429)?"""
+    return time.time() < live.get("every_until", 0) and live.get("every", 0) > live_base()
+
+
+def status_every():
+    """Nhip hoi Bybit so du + position: 3s; 1s khi tin /status dang tu sua 1s/lan (de so lieu doi kip moi giay)."""
+    return 1 if (live.get("mid") and live_every() == 1) else 3
+
+
 def live_stamp():
     e = live_every() if live.get("mid") else refresh_s()
     tail = f" · {e}s/lần" if e and live.get("mid") else ""
+    if tail and live_limited():
+        tail += f" (Telegram giới hạn tới {datetime.fromtimestamp(live['every_until']).strftime('%H:%M')})"
     return f"Last Update: {datetime.now().strftime('%H:%M:%S')}{tail}"
 
 
@@ -4098,7 +4121,7 @@ async def live_loop():
     if lm:                             # tiep tuc sau khi tool khoi dong lai / update
         live.update(chat=lm[0], mid=lm[1], rich=bool(lm[2]), start=time.time())
     while True:
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.2 if refresh_s() == 1 else 1)
         try:
             if not live["mid"] or not cfg["bot_token"]:
                 continue
@@ -4116,11 +4139,12 @@ async def live_loop():
             async with live_lock():
                 if live_sig() != sig:      # nut vua bam doi tin trong luc cho -> tinh lai
                     sig = live_sig()
+                t_edit = time.time()
                 r = await live_edit(live["chat"], live["mid"], live["rich"])
             desc = str(r.get("description") or "")
             live_note(r, "auto")
             if r.get("ok") or "not modified" in desc:
-                live.update(sig=sig, t=time.time())
+                live.update(sig=sig, t=t_edit if every == 1 else time.time())
             elif "Too Many Requests" in desc or "retry after" in desc.lower():
                 wait = float((r.get("parameters") or {}).get("retry_after") or 10)
                 live["wait"] = time.time() + wait + 1
@@ -4674,7 +4698,7 @@ async def chart_loop():
                 continue                     # dang vao/dong lenh -> nhuong duong
             nxt = now + 5                    # loi thi 5 giay sau thu lai
             await render_view(tgs)
-            nxt = time.time() + refresh_s()
+            nxt = time.time() + max(3, refresh_s())
         except Exception as e:
             log(f"chart /status: {type(e).__name__}: {str(e)[:100]}")
             nxt = time.time() + 10

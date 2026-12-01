@@ -4,10 +4,11 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.5"
+VERSION = "1.39.6"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.6", ["/per: các mốc ở cột bên trái của biểu đồ balance giờ là số tròn (ví dụ 200 · 250 · 300 · 350 · 400) thay vì số lẻ"]),
     ("1.39.5", ["/setting → ⏱ 1 giờ đầu sau khi mở lệnh: thêm lựa chọn 1s/lần (khi chọn, tool cũng lấy số liệu Bybit mỗi giây). Lưu ý 1s sát mức Telegram cho phép nên dễ bị giới hạn hơn 3s",
                 "Khi Telegram giới hạn tốc độ sửa tin và tool phải sửa chậm lại, dòng Last Update ghi rõ lý do và giờ hết hạn, ví dụ: 15s/lần (Telegram giới hạn tới 09:10)"]),
     ("1.39.4", ["Thêm 1 lớp dự phòng khi gửi lệnh: nếu WebSocket không dùng được và địa chỉ chính của Bybit (api.bybit.com) cũng lỗi mạng 2 lần, tool gửi lệnh qua địa chỉ chính thức thứ hai của Bybit (api.bytick.com). Mọi lần gửi lại dùng cùng một mã lệnh nên không bao giờ vào trùng",
@@ -4250,6 +4251,24 @@ _FONT = {
 }
 
 
+def nice_axis(lo, hi, n=4):
+    """Truc doc so tron: -> (duoi, tren, buoc) voi buoc thuoc 1 / 2 / 2.5 / 5 x 10^k, ~n khoang (vd 205..384 -> 200, 400, 50)."""
+    span = max(abs(hi) * 0.01, 0.4)          # bien do toi thieu: balance gan nhu dung yen -> duong nam ngang
+    if hi - lo < span:
+        mid = (hi + lo) / 2
+        lo, hi = mid - span / 2, mid + span / 2
+    hi += (hi - lo) * 0.06                   # chua cho phia tren cho nhan gia tri hien tai
+    best = None
+    for k in (n, n + 1, n + 2):              # chon buoc de duong bieu do chiem nhieu chieu cao nhat
+        raw = (hi - lo) / k
+        mag = 10 ** math.floor(math.log10(raw))
+        step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw * 0.999)
+        a, b = math.floor(lo / step + 1e-9) * step, math.ceil(hi / step - 1e-9) * step
+        if best is None or b - a < (best[1] - best[0]) * 0.999:
+            best = (a, b, step)
+    return best
+
+
 def render_chart(points, ticks, W=900, H=420):
     """points = [(ts, value)] tang dan theo ts; ticks = [(ts, nhan)] cho truc ngang. -> bytes PNG"""
     L, R, T, Bm = 104, 24, 22, 46            # le trai/phai/tren/duoi
@@ -4285,18 +4304,12 @@ def render_chart(points, ticks, W=900, H=420):
     GRID, AXIS, TXT, LINE, FILL = b"\xe6\xe9\xee", b"\x9a\xa3\xaf", b"\x4a\x52\x5e", b"\x2f\x7f\xe0", b"\xe6\xf0\xfc"
     t0, t1 = ticks[0][0], ticks[-1][0]
     vals = [v for _, v in points]
-    lo, hi = min(vals), max(vals)
-    pad = (hi - lo) * 0.15
-    lo, hi = lo - pad, hi + pad
-    span = max(abs(hi) * 0.01, 0.4)          # bien do toi thieu: balance gan nhu dung yen -> duong nam ngang, moc khong lap
-    if hi - lo < span:
-        mid = (hi + lo) / 2
-        lo, hi = mid - span / 2, mid + span / 2
+    lo, hi, step = nice_axis(min(vals), max(vals))       # moc truc doc la so tron (200, 250, 300...)
     X = lambda t: L + int((t - t0) / (t1 - t0) * (W - L - R))
     Y = lambda v: T + int((hi - v) / (hi - lo) * (H - T - Bm))
-    dec = 2 if hi - lo < 50 else (1 if hi - lo < 500 else 0)
-    for k in range(5):                       # luoi ngang + nhan truc doc
-        v = lo + (hi - lo) * k / 4
+    dec = 0 if abs(step - round(step)) < 1e-9 else (1 if abs(step * 10 - round(step * 10)) < 1e-9 else 2)
+    for k in range(int(round((hi - lo) / step)) + 1):    # luoi ngang + nhan truc doc
+        v = lo + step * k
         y = Y(v)
         hline(L, W - R, y, GRID)
         lab = f"{v:.{dec}f}"

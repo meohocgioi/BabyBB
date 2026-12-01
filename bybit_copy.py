@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.3"
+VERSION = "1.39.4"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.4", ["Thêm 1 lớp dự phòng khi gửi lệnh: nếu WebSocket không dùng được và địa chỉ chính của Bybit (api.bybit.com) cũng lỗi mạng 2 lần, tool gửi lệnh qua địa chỉ chính thức thứ hai của Bybit (api.bytick.com). Mọi lần gửi lại dùng cùng một mã lệnh nên không bao giờ vào trùng",
+                "Đóng lệnh (Close Order, /close) giờ cũng có đủ các lớp gửi lại này — trước đây đường thường chỉ thử 1 lần"]),
     ("1.39.3", ["Làm nóng thêm riêng đường lệnh vào của từng kết nối WebSocket (bằng 1 lệnh thử chắc chắn bị sàn từ chối: nhỏ hơn mức tối thiểu, chỉ-giảm, giá 1 USDT) để lệnh đầu tiên sau khi khởi động / kết nối lại cũng nhanh như các lệnh sau",
                 "/debug ghi thời gian các lần làm nóng lệnh vào và số lần WebSocket phải kết nối lại"]),
     ("1.39.2", ["Lệnh đầu tiên qua WebSocket không còn chậm ~450ms: ngay khi kết nối, tool tự \"làm nóng\" đường lệnh của từng acc bằng 1 yêu cầu huỷ một lệnh không tồn tại (vô hại), lặp lại 45 giây/lần; /debug ghi thời gian các lần làm nóng",
@@ -435,17 +437,17 @@ class Bybit:
     def __init__(self, name, key, secret, base):
         self.name, self.key, self.secret, self.base = name, key, secret.encode(), base
 
-    async def req(self, method, path, params=None, auth=True):
-        r = await self._req(method, path, params, auth)
+    async def req(self, method, path, params=None, auth=True, host=None):
+        r = await self._req(method, path, params, auth, host)
         if auth and is_time_error(r):
             # Dong ho may lech so voi Bybit -> dong bo lai ngay roi gui lai 1 lan
             await sync_time(force=True)
-            r = await self._req(method, path, params, auth)
+            r = await self._req(method, path, params, auth, host)
             if is_time_error(r):
                 r["retMsg"] = "Lệch giờ với Bybit — tool đang tự đồng bộ lại, thử lại sau vài giây"
         return r
 
-    async def _req(self, method, path, params=None, auth=True):
+    async def _req(self, method, path, params=None, auth=True, host=None):
         params = params or {}
         headers = {}
         if method == "GET":
@@ -469,9 +471,9 @@ class Bybit:
         fast = sess is not None
         if not fast:
             sess = http
-        alt = fast_base if (fast and fast_base and ALT_BASE.get(self.base) == fast_base) else None
-        if alt:
-            url = alt + url[len(self.base):]
+        alt = fast_base if (fast and fast_base and not host and ALT_BASE.get(self.base) == fast_base) else None
+        if alt or host:
+            url = (host or alt) + url[len(self.base):]     # host: dia chi du phong duoc chi dinh cho lan gui nay
         ctx = {}
         try:
             async with sess.request(method, url, data=data, headers=headers, trace_request_ctx=ctx) as r:
@@ -961,6 +963,36 @@ def is_dup(r):
     return r.get("retCode") == 110072 or "duplicate" in str(r.get("retMsg", "")).lower()
 
 
+NET_ERR = (asyncio.TimeoutError, aiohttp.ClientError, OSError)
+
+
+async def rest_order(c, body, maybe=False, stat=None):
+    """Gui lenh bang duong thuong (REST): dia chi chinh -> thu lai 1 lan -> dia chi du phong chinh thuc cua Bybit.
+    Moi lan gui dung CUNG orderLinkId nen Bybit tu chan trung: lan truoc da toi noi thi lan sau bao 'trung' = da vao lenh."""
+    alt = ALT_BASE.get(getattr(c, "base", None))
+    hosts = [None, None] + ([alt] if alt else [])
+    err = ""
+    for k, host in enumerate(hosts):
+        try:
+            t_req = time.time()
+            r = await c.req("POST", "/v5/order/create", body, **({"host": host} if host else {}))
+        except NET_ERR as e:
+            err = type(e).__name__
+            if k == 0:
+                await asyncio.sleep(0.15)
+            continue
+        if stat is not None:
+            stat.setdefault("rt", []).append((time.time() - t_req) * 1000)
+            if isinstance(r, dict) and r.get("_new"):
+                stat["new"] = stat.get("new", 0) + 1
+        if host:
+            log(f"{c.name}: không tới được {c.base.split('//')[-1]} ({err}) — lệnh đã gửi qua địa chỉ dự phòng {host.split('//')[-1]}")
+        if (k or maybe) and is_dup(r):
+            return {"retCode": 0, "retMsg": "OK"}           # lan gui truoc da toi Bybit va da vao lenh
+        return r
+    return {"retCode": -1, "retMsg": f"mạng tới Bybit lỗi: {err or 'không gửi được'}"}
+
+
 async def ws_trade_loop():
     """Moi acc 1 ket noi WebSocket Trade; doi danh sach acc / API key -> mo lai."""
     while True:
@@ -1129,22 +1161,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 order_stat["ws"] = order_stat.get("ws", 0) + 1
                 via_ws[0] = True
                 return r
-            for k in range(2):
-                try:
-                    t_req = time.time()
-                    r = await c.req("POST", "/v5/order/create", body)
-                    order_stat.setdefault("rt", []).append((time.time() - t_req) * 1000)
-                    if isinstance(r, dict) and r.get("_new"):
-                        order_stat["new"] = order_stat.get("new", 0) + 1
-                except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-                    if k:
-                        return {"retCode": -1, "retMsg": f"mạng tới Bybit lỗi: {type(e).__name__}"}
-                    await asyncio.sleep(0.15)
-                    continue
-                if (k or maybe) and is_dup(r):
-                    return {"retCode": 0, "retMsg": "OK"}       # lan gui truoc da toi Bybit va da vao lenh
-                return r
-            return {"retCode": -1, "retMsg": "mạng tới Bybit lỗi"}
+            return await rest_order(c, body, maybe, order_stat)
         tpsl = {}
         if tp:
             tpsl["takeProfit"] = fmt(round_tick(D(price) * (1 + d * D(tp) / 100), ins["tick"]))
@@ -2418,9 +2435,7 @@ async def close_one(c, pct=100, plan=None, only=None, ack=None):
                     "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"}
             r, maybe = await ws_order(c, body)
             if r is None:
-                r = await c.req("POST", "/v5/order/create", body)
-                if maybe and is_dup(r):
-                    r = {"retCode": 0, "retMsg": "OK"}
+                r = await rest_order(c, body, maybe)
             return r
         for p in list(plist):
             if only and p["symbol"] != only:

@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.6"
+VERSION = "1.39.7"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.7", ["Vào lệnh không còn bị Bybit từ chối vì \"risk tier\" (giới hạn rủi ro): tool lấy sẵn bảng bậc rủi ro của từng coin, tính trước mức đòn bẩy mà Bybit cho mở đủ size; nếu vẫn bị từ chối thì tự hạ đòn bẩy rồi gửi lại, số dư không đủ ở mức đó thì vào size lớn nhất có thể",
+                "Khi thiếu ký quỹ, tool không còn nâng đòn bẩy vượt quá mức mà bậc rủi ro cho phép với size đang đặt (trước đây nâng thẳng lên max của coin nên bị từ chối)"]),
     ("1.39.6", ["/per: các mốc ở cột bên trái của biểu đồ balance giờ là số tròn (ví dụ 200 · 250 · 300 · 350 · 400) thay vì số lẻ"]),
     ("1.39.5", ["/setting → ⏱ 1 giờ đầu sau khi mở lệnh: thêm lựa chọn 1s/lần (khi chọn, tool cũng lấy số liệu Bybit mỗi giây). Lưu ý 1s sát mức Telegram cho phép nên dễ bị giới hạn hơn 3s",
                 "Khi Telegram giới hạn tốc độ sửa tin và tool phải sửa chậm lại, dòng Last Update ghi rõ lý do và giờ hết hạn, ví dụ: 15s/lần (Telegram giới hạn tới 09:10)"]),
@@ -295,6 +297,8 @@ time_offset = 0        # ms lech gio so voi Bybit
 seen_msgs = deque(maxlen=200)
 prices = {"t": 0.0, "map": {}}   # gia moi nhat cua tat ca hop dong (cap nhat moi giay)
 lev_cache = {}                   # (ten acc, symbol) -> don bay da dat tren Bybit
+risk_tiers = {}                  # symbol -> [(gia tri position toi da, don bay toi da cua bac)] — bac rui ro cua Bybit
+RISK_ROOM = 0.98                 # chi dung 98% muc tran cua bac (Bybit tinh ca lenh dang cho + gia co the nhich len)
 PRICE_MAX_AGE = 4
 
 
@@ -590,6 +594,110 @@ def _store_instrument(it):
         }
     except Exception:
         pass
+
+
+def _store_tiers(rows):
+    by = {}
+    for it in rows:
+        try:
+            by.setdefault(it["symbol"], []).append((float(it["riskLimitValue"]), float(it["maxLeverage"])))
+        except Exception:
+            pass
+    for sym, v in by.items():
+        risk_tiers[sym] = sorted(v)
+    return len(by)
+
+
+async def load_tiers(symbol=None):
+    """Bang bac rui ro (risk limit) cua Bybit: moi bac = gia tri position toi da + don bay toi da duoc dung o bac do."""
+    pub, cursor, rows = public_client(), "", []
+    while True:
+        p = {"category": "linear"}
+        if symbol:
+            p["symbol"] = symbol
+        if cursor:
+            p["cursor"] = cursor
+        r = await pub.req("GET", "/v5/market/risk-limit", p, auth=False)
+        if r.get("retCode") != 0:
+            raise RuntimeError(r.get("retMsg"))
+        rows += r["result"].get("list") or []
+        cursor = r["result"].get("nextPageCursor") or ""
+        if not cursor or symbol:
+            break
+        await asyncio.sleep(0.2)             # ~15 coin / trang: di tu tu, khong tranh duong voi lenh
+    return _store_tiers(rows)
+
+
+async def risk_loop():
+    """Lay san bang bac rui ro cua moi coin (lam moi 6 gio/lan) de luc vao lenh tinh duoc ngay don bay + size hop le."""
+    while True:
+        try:
+            if clients:
+                await load_tiers()
+                await asyncio.sleep(6 * 3600)
+                continue
+        except Exception as e:
+            log(f"Chưa lấy được bảng bậc rủi ro của Bybit ({str(e)[:80]}) — thử lại sau 5 phút")
+        await asyncio.sleep(300 if clients else 5)
+
+
+def tier_cap(symbol, lev):
+    """Gia tri position toi da Bybit cho phep khi dat don bay lev (None = chua co bang bac rui ro cua coin nay)."""
+    t = risk_tiers.get(symbol)
+    if not t:
+        return None
+    ok = [v for v, ml in t if ml + 1e-9 >= float(lev)]
+    return max(ok) if ok else 0.0
+
+
+def risk_fits(symbol, lev, value):
+    cap = tier_cap(symbol, lev)
+    return cap is None or value <= cap * RISK_ROOM + 0.01
+
+
+def risk_maxlev(symbol, value, maxlev):
+    """Don bay cao nhat ma bac rui ro van cho mo position gia tri value (chua co bang -> max cua coin)."""
+    t = risk_tiers.get(symbol)
+    if not t:
+        return maxlev
+    ok = [ml for v, ml in t if v * RISK_ROOM >= value]
+    return min(maxlev, max(ok) if ok else min(ml for _, ml in t))
+
+
+def risk_reject(r):
+    """Bybit tu choi vi gia tri position vuot tran cua bac rui ro o don bay dang dat."""
+    m = str(r.get("retMsg", "")).lower()
+    return r.get("retCode") == 110086 or "risk tier" in m or "risk limit" in m
+
+
+def risk_plan(symbol, want, avail, lev0, maxlev, ex_val=0.0, cur=None, hint=None, shrink=1.0, only=None):
+    """Don bay + size kha thi NHAT khi bi bac rui ro gioi han: don bay cao -> tran gia tri position thap,
+    don bay thap -> can nhieu ky quy. Thu moi muc don bay, lay muc cho size lon nhat (<= want); bang nhau thi lay
+    muc gan lev0 nhat. hint = 'ha don bay xuong N tro xuong' Bybit ghi trong loi. -> (lev, size)"""
+    total = avail + (ex_val / cur if ex_val and cur else 0.0)
+
+    def margin(L):                       # size them toi da theo ky quy (chua 5% du phong + phi), tinh ca position cu
+        return max(0.0, (total * SAFETY - ex_val / L) / (1 / L + FEE_RESERVE))
+
+    def tier(L):                         # size them toi da theo bac rui ro
+        if hint is not None and L > hint + 1e-9:
+            return 0.0
+        cap = tier_cap(symbol, L)
+        return float("inf") if cap is None else max(0.0, cap * RISK_ROOM - ex_val)
+    if only is not None:
+        cands = {float(only)}
+    else:
+        cands = {float(x) for x in range(1, int(maxlev) + 1)} | {float(lev0)}
+        cands |= {ml for _, ml in risk_tiers.get(symbol) or []}
+        if hint is not None:
+            cands.add(float(hint))
+        cands = {L for L in cands if 1 <= L <= maxlev + 1e-9}
+    best = [(min(want, margin(L), tier(L)) * shrink, L) for L in sorted(cands)]
+    top = max(v for v, _ in best)
+    if top <= 0:
+        return lev0, 0.0
+    v, L = min(((v, L) for v, L in best if v >= top - max(0.01, top * 0.001)), key=lambda x: (abs(x[1] - float(lev0)), x[1]))
+    return (int(L) if L == int(L) else L), v
 
 
 async def load_instruments(symbol=None):
@@ -1065,6 +1173,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
     ins = instruments[symbol]
     size_note, lev_first = "", False           # ghi chu giam size (chi 1 cau) · phai doi don bay TRUOC khi gui lenh
     ex, fixed_lev = None, False
+    ex_val0, cur0 = 0.0, None                  # gia tri + don bay cua position cung chieu dang co (neu co)
     try:
         if allin:
             st = status.get(c.name) or {}      # so du duoc cap nhat moi 3 giay
@@ -1104,6 +1213,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                     lev, real, note, size_note = cur, notional, "", ""
                 else:
                     ex_val = float(ex["size"]) * ex["avg"]
+                    ex_val0, cur0 = ex_val, cur
                     room = avail * SAFETY + ex_val / cur          # ky quy co the dung cho ca position
                     need = math.ceil((ex_val + notional) / room) if room > 0 else ins["maxlev"]
                     lev = max(cur, min(max(need, 1), ins["maxlev"]))
@@ -1125,10 +1235,23 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                         lev_first = True           # lenh tinh theo don bay moi: gui truoc khi doi chac chan bi tu choi
         # Dat don bay SONG SONG voi lenh (khong cho) -> tiet kiem 1 luot di-ve toi Bybit.
         # Neu da biet don bay dang dung thi bo qua luon.
+        same = not (ex and ex["side"] != side)         # khong phai lenh nguoc chieu (giam / dao position)
+        if same and not risk_fits(symbol, lev, real + ex_val0):
+            # Bac rui ro cua Bybit: don bay cang cao thi gia tri position toi da cang thap. Muc don bay da tinh
+            # khong mo noi size nay -> chon don bay + size kha thi nhat TRUOC khi gui (khong de Bybit tu choi).
+            L2, S2 = risk_plan(symbol, real, avail, lev, ins["maxlev"], ex_val0, cur0)
+            if S2 > 0:
+                if S2 < real - 0.01:
+                    size_note = f" (giảm size còn {S2:.0f} USDT — tối đa Bybit cho phép với số dư này)"
+                lev, real = L2, S2
+                if ex_val0:
+                    lev_first = float(lev) != float(cur0)
+                    note = f" | cả position x{cur0:g} → x{lev:g}" if lev_first else ""
         lev_task, pre_err, lazy = None, None, False
         known = lev_cache.get((c.name, symbol))
         cross = margin_mode.get(c.name) in ("REGULAR_MARGIN", "PORTFOLIO_MARGIN")
-        if not allin and not fixed_lev and ex is None and cross and (known is None or known >= float(lev)):
+        keep_ok = risk_fits(symbol, ins["maxlev"], real) if known is None else risk_fits(symbol, known, real)
+        if not allin and not fixed_lev and ex is None and cross and keep_ok and (known is None or known >= float(lev)):
             # /lev auto + Cross Margin + chua co position: don bay khong doi gia thanh ly, chi can DU de mo size.
             # Doi don bay cung luc voi lenh lam lenh cham han (Bybit xu ly lan luot tung yeu cau cua 1 acc) ->
             # da biet don bay tren san du dung thi giu nguyen; chua biet thi gui lenh luon, Bybit bao thieu ky quy moi doi.
@@ -1179,7 +1302,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 order["positionIdx"] = 1 if side == "Buy" else 2   # tai khoan dang o hedge mode
                 hedge_accs.add(c.name)
                 r = await create({**order, **tpsl})
-            if r.get("retCode") != 0 and tpsl and lev_task is None and not short_margin(r):
+            if r.get("retCode") != 0 and tpsl and lev_task is None and not short_margin(r) and not risk_reject(r):
                 # TP/SL bi tu choi (gia chay qua nhanh) -> vao lenh truoc, dat TP/SL sau
                 r = await create(order)
             return r
@@ -1194,10 +1317,43 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             if r.get("retCode") != 0 and not lev_err:
                 r = await place()          # lenh den truoc khi don bay kip doi -> gui lai
         # Thieu ky quy (so du vua doi, gia chay...): nang don bay len max cua coin, roi moi giam dan size
-        tries, want0, refreshed = 0, real, False
-        while r.get("retCode") != 0 and short_margin(r) and tries < 4:
+        tries, want0, refreshed, rk, why = 0, real, False, 0, "thiếu ký quỹ"
+        while r.get("retCode") != 0 and ((short_margin(r) and tries < 4) or (same and risk_reject(r) and rk < 3)):
+            if not short_margin(r):
+                # Vuot tran bac rui ro o don bay dang dat tren san -> doi sang don bay + size kha thi nhat, gui lai
+                rk += 1
+                m_h = re.search(r"leverage to (\d+(?:\.\d+)?) or below", str(r.get("retMsg", "")), re.I)
+                if symbol not in risk_tiers:
+                    try:
+                        await asyncio.wait_for(load_tiers(symbol), 3)
+                    except Exception:
+                        pass
+                # goi y cua Bybit tinh cho size DANG DAT; da co bang bac thi tinh theo bang (size nho hon co the dung don bay cao hon)
+                hint = float(m_h.group(1)) if (m_h and symbol not in risk_tiers) else None
+                L2, S2 = risk_plan(symbol, want0, avail, lev, ins["maxlev"], ex_val0, cur0, hint, 0.85 ** (rk - 1))
+                on_ex = lev_cache.get((c.name, symbol))
+                if S2 > 0 and (on_ex is None or float(on_ex) != float(L2)):
+                    err = await set_lev(c, symbol, L2)
+                    if err and on_ex is not None:      # khong doi duoc don bay -> giu don bay cu, chi giam size cho vua bac
+                        L2, S2 = risk_plan(symbol, want0, avail, on_ex, ins["maxlev"], ex_val0, cur0, None,
+                                           0.85 ** (rk - 1), only=on_ex)
+                    elif err:
+                        lev_err = err
+                        break
+                q2 = min(floor_step(D(S2) / D(price), ins["step"]), ins["maxmkt"])
+                if S2 <= 0 or q2 < ins["min"]:
+                    break
+                if S2 < want0 - 0.01:
+                    why = "giới hạn rủi ro của Bybit"
+                elif rk == 1 and float(L2) != float(lev):
+                    note += f" (Bybit giới hạn size ở đòn bẩy cao → dùng x{L2:g})"
+                lev, real, lazy, qty = L2, S2, False, q2
+                order["qty"] = fmt(qty)
+                r = await place()
+                continue
             tries += 1
-            mx = int(ins["maxlev"]) if ins["maxlev"] == int(ins["maxlev"]) else ins["maxlev"]
+            mx = risk_maxlev(symbol, real + ex_val0, ins["maxlev"])    # nang don bay nhung khong vuot muc bac rui ro cho phep
+            mx = int(mx) if mx == int(mx) else mx
             if lazy:                           # don bay dang dat tren san thap hon muc can -> dat dung muc can, gui lai
                 lazy = False
                 lev_err = await set_lev(c, symbol, lev)
@@ -1227,11 +1383,11 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             order["qty"] = fmt(qty)
             r = await place()
         if r.get("retCode") == 0 and real < want0 - 0.01:
-            size_note = f" (giảm size còn {float(qty) * price:.0f} USDT vì thiếu ký quỹ)"
+            size_note = f" (giảm size còn {float(qty) * price:.0f} USDT vì {why})"
         if r.get("retCode") != 0:
             extra = f" | đặt đòn bẩy x{lev:g} lỗi: {lev_err}" if lev_err else ""
             return f"❌ {c.name}: vào lệnh lỗi: {r.get('retMsg')}{extra}"
-        if tries or n_try[0] > 1:
+        if tries or rk or n_try[0] > 1:
             t_ack = time.time()        # phai gui lai -> tinh theo lan gui cuoi
             order_stat["resend"] = order_stat.get("resend", 0) + n_try[0] - 1
         order_ack["t"] = max(order_ack["t"], t_ack)
@@ -5630,6 +5786,15 @@ def selftest():
     cfg["realized"] = {"pnl": 0.0, "fee": 0.0, "n": 0}
     assert CHANGELOG[0][0] == VERSION, "CHANGELOG thieu ban hien tai"
     assert status_text() and HELP_TEXT and "__VERSION__" in HTML and chan_norm() is not None
+    risk_tiers["TSTUSDT"] = [(4000.0, 50.0), (20000.0, 20.0), (100000.0, 10.0)]
+    assert tier_cap("TSTUSDT", 50) == 4000 and tier_cap("TSTUSDT", 25) == 4000 and tier_cap("TSTUSDT", 20) == 20000
+    assert tier_cap("TSTUSDT", 9) == 100000 and tier_cap("NONEUSDT", 9) is None
+    assert risk_maxlev("TSTUSDT", 5000, 50) == 20 and risk_maxlev("TSTUSDT", 3000, 50) == 50
+    assert risk_plan("TSTUSDT", 5000, 580, 50, 50)[0] <= 20 and risk_plan("TSTUSDT", 5000, 580, 50, 50)[1] == 5000
+    assert risk_plan("TSTUSDT", 5000, 580, 10, 50) == (10, 5000)
+    _l, _s = risk_plan("TSTUSDT", 30000, 580, 50, 50)          # so du 580: toi da ~ 580*0.95*20 o x20 (tran 20000*0.98)
+    assert _l == 20 and 10000 < _s < 11020, (_l, _s)
+    risk_tiers.pop("TSTUSDT")
     print("selftest ok", VERSION)
 
 
@@ -5704,6 +5869,7 @@ async def main():
     asyncio.create_task(order_lane_loop())
     asyncio.create_task(ws_trade_loop())
     asyncio.create_task(margin_mode_loop())
+    asyncio.create_task(risk_loop())
     asyncio.create_task(web_listen_loop())
     await asyncio.Event().wait()
 

@@ -4,10 +4,13 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.7"
+VERSION = "1.39.8"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.8", ["Size lớn hơn khối lượng tối đa cho 1 lệnh market của coin: tool tự chia thành nhiều lệnh bằng nhau, gửi cùng lúc (trước đây âm thầm cắt size xuống mức tối đa). Bybit vẫn báo 1 lệnh quá lớn thì tự chia nhỏ hơn nữa",
+                "Size quá lớn so với số dư / đòn bẩy / giới hạn của Bybit: tool tự hạ xuống size lớn nhất vào được và ghi rõ ở dòng 💡 cuối tin kết quả. Các lỗi \"vượt giới hạn\" khác của Bybit cũng được thử lại với size nhỏ dần thay vì báo lỗi",
+                "Nếu chỉ vào được một phần thì báo ✅ kèm size thực tế, không báo ❌ cho cả lệnh"]),
     ("1.39.7", ["Vào lệnh không còn bị Bybit từ chối vì \"risk tier\" (giới hạn rủi ro): tool lấy sẵn bảng bậc rủi ro của từng coin, tính trước mức đòn bẩy mà Bybit cho mở đủ size; nếu vẫn bị từ chối thì tự hạ đòn bẩy rồi gửi lại, số dư không đủ ở mức đó thì vào size lớn nhất có thể",
                 "Khi thiếu ký quỹ, tool không còn nâng đòn bẩy vượt quá mức mà bậc rủi ro cho phép với size đang đặt (trước đây nâng thẳng lên max của coin nên bị từ chối)"]),
     ("1.39.6", ["/per: các mốc ở cột bên trái của biểu đồ balance giờ là số tròn (ví dụ 200 · 250 · 300 · 350 · 400) thay vì số lẻ"]),
@@ -667,7 +670,42 @@ def risk_maxlev(symbol, value, maxlev):
 def risk_reject(r):
     """Bybit tu choi vi gia tri position vuot tran cua bac rui ro o don bay dang dat."""
     m = str(r.get("retMsg", "")).lower()
-    return r.get("retCode") == 110086 or "risk tier" in m or "risk limit" in m
+    return r.get("retCode") in (110086, 110090, 3400139) or "risk tier" in m or "risk limit" in m
+
+
+def qty_reject(r):
+    """Bybit tu choi vi so luong cua 1 LENH qua lon (vuot khoi luong toi da cho 1 lenh market)."""
+    m = str(r.get("retMsg", "")).lower()
+    if risk_reject(r) or short_margin(r):
+        return False
+    q = any(w in m for w in ("qty", "quantity", "contracts", "order size", "order amount"))
+    return "too large" in m or (q and any(w in m for w in ("max", "exceed", "upper limit")))
+
+
+def limit_reject(r):
+    """Loi dang 'vuot gioi han' khac cua Bybit (open interest, gioi han position...) -> thu lai voi size nho hon."""
+    m = str(r.get("retMsg", "")).lower()
+    if r.get("retCode") == 10006 or any(w in m for w in ("price", "rate limit", "too many", "lower", "below", "minimum",
+                                                         "permission", "api key", "apikey", " ip")):
+        return False                     # gioi han toc do / gia / muc toi thieu / quyen: giam size khong giai quyet duoc
+    return r.get("retCode") in (110021, 110131) or any(w in m for w in ("limit", "exceed", "too large", "maximum"))
+
+
+def split_qty(total, cap, step, minq):
+    """Chia total thanh it lenh nhat, moi lenh <= cap (khoi luong toi da 1 lenh market), cac lenh bang nhau (lech toi da 1 buoc)."""
+    if cap <= 0 or total <= cap:
+        return [total]
+    n = int((total / cap).to_integral_value(rounding="ROUND_CEILING"))
+    base = floor_step(total / n, step)
+    parts = [base] * n
+    left = total - base * n
+    i = 0
+    while left >= step and i < n:
+        if parts[i] + step <= cap:
+            parts[i] += step
+            left -= step
+        i += 1
+    return [p for p in parts if p >= minq] or [total]
 
 
 def risk_plan(symbol, want, avail, lev0, maxlev, ex_val=0.0, cur=None, hint=None, shrink=1.0, only=None):
@@ -1263,7 +1301,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 pre_err = await set_lev(c, symbol, lev)
             else:
                 lev_task = asyncio.create_task(set_lev(c, symbol, lev))
-        qty = min(floor_step(D(real) / D(price), ins["step"]), ins["maxmkt"])
+        qty = floor_step(D(real) / D(price), ins["step"])     # TONG so luong; vuot muc toi da 1 lenh market -> place() tu chia
         if qty < ins["min"]:
             return f"❌ {c.name}: size quá nhỏ (min ≈ {min_usdt(symbol, price):g} USDT)"
         d = 1 if side == "Buy" else -1     # Long: TP tren, SL duoi. Short: nguoc lai
@@ -1296,16 +1334,55 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         if tpsl:
             tpsl["tpslMode"] = "Full"
 
-        async def place():
-            r = await create({**order, **tpsl})
+        filled, cap_q, n_parts = [D(0)], [ins["maxmkt"]], [0]   # da vao · tran so luong 1 lenh · so lenh da khop
+
+        async def place_one(q):
+            body = {**order, "qty": fmt(q)}
+            r = await create({**body, **tpsl})
             if r.get("retCode") != 0 and "position idx" in str(r.get("retMsg", "")).lower():
-                order["positionIdx"] = 1 if side == "Buy" else 2   # tai khoan dang o hedge mode
+                order["positionIdx"] = body["positionIdx"] = 1 if side == "Buy" else 2   # tai khoan dang o hedge mode
                 hedge_accs.add(c.name)
-                r = await create({**order, **tpsl})
-            if r.get("retCode") != 0 and tpsl and lev_task is None and not short_margin(r) and not risk_reject(r):
+                r = await create({**body, **tpsl})
+            if r.get("retCode") != 0 and tpsl and lev_task is None and not short_margin(r) and not risk_reject(r) \
+                    and not qty_reject(r):
                 # TP/SL bi tu choi (gia chay qua nhanh) -> vao lenh truoc, dat TP/SL sau
-                r = await create(order)
+                r = await create(body)
             return r
+
+        async def place():
+            """Gui phan CON THIEU cua order['qty'] (tong muc tieu). Lon hon khoi luong toi da cua 1 lenh market ->
+            chia thanh nhieu lenh bang nhau, gui cung luc (moi dot 5 lenh). Bybit van bao 1 lenh qua lon -> chia nho hon."""
+            bad = {"retCode": 0, "retMsg": "OK"}
+            for _ in range(5):
+                rem = D(order["qty"]) - filled[0]
+                if rem < ins["min"]:
+                    return {"retCode": 0, "retMsg": "OK"}
+                parts, bad = split_qty(rem, cap_q[0], ins["step"], ins["min"]), None
+                for i in range(0, len(parts), 5):
+                    grp = parts[i:i + 5]
+                    # 1 lenh (truong hop thuong gap): goi thang, de lenh len duong TRUOC yeu cau doi don bay dang chay song song
+                    rs = [await place_one(grp[0])] if len(grp) == 1 else await asyncio.gather(*(place_one(p) for p in grp))
+                    for p, x in zip(grp, rs):
+                        if x.get("retCode") == 0:
+                            filled[0] += p
+                            n_parts[0] += 1
+                        elif bad is None:
+                            bad = x
+                    if bad:
+                        break
+                if bad is None:
+                    return {"retCode": 0, "retMsg": "OK"}
+                if not qty_reject(bad):
+                    return bad
+                try:                               # muc toi da 1 lenh cua san vua doi? -> lay lai, roi chia nho hon
+                    await asyncio.wait_for(load_instruments(symbol), 3)
+                except Exception:
+                    pass
+                new_cap = floor_step(min(instruments[symbol]["maxmkt"], max(parts) / 2), ins["step"])
+                if new_cap < ins["min"]:
+                    return bad
+                cap_q[0] = new_cap
+            return bad
 
         pos_dirty[c.name] = time.time()
         r = await place()
@@ -1317,8 +1394,20 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
             if r.get("retCode") != 0 and not lev_err:
                 r = await place()          # lenh den truoc khi don bay kip doi -> gui lai
         # Thieu ky quy (so du vua doi, gia chay...): nang don bay len max cua coin, roi moi giam dan size
-        tries, want0, refreshed, rk, why = 0, real, False, 0, "thiếu ký quỹ"
-        while r.get("retCode") != 0 and ((short_margin(r) and tries < 4) or (same and risk_reject(r) and rk < 3)):
+        tries, want0, refreshed, rk, why, gk = 0, real, False, 0, "thiếu ký quỹ", 0
+        while r.get("retCode") != 0 and ((short_margin(r) and tries < 4) or (same and risk_reject(r) and rk < 3)
+                                         or (same and limit_reject(r) and gk < 4)):
+            if (not short_margin(r) or tries >= 4) and (not risk_reject(r) or rk >= 3):
+                # Loi 'vuot gioi han' khac cua Bybit -> giam dan size (70% moi lan) cho toi khi vao duoc
+                gk += 1
+                real, why = real * 0.7, "Bybit giới hạn size của lệnh này"
+                q2 = floor_step(D(real) / D(price), ins["step"])
+                if q2 < ins["min"] or q2 - filled[0] < ins["min"]:
+                    break
+                qty = q2
+                order["qty"] = fmt(qty)
+                r = await place()
+                continue
             if not short_margin(r):
                 # Vuot tran bac rui ro o don bay dang dat tren san -> doi sang don bay + size kha thi nhat, gui lai
                 rk += 1
@@ -1340,7 +1429,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                     elif err:
                         lev_err = err
                         break
-                q2 = min(floor_step(D(S2) / D(price), ins["step"]), ins["maxmkt"])
+                q2 = floor_step(D(S2) / D(price), ins["step"])
                 if S2 <= 0 or q2 < ins["min"]:
                     break
                 if S2 < want0 - 0.01:
@@ -1371,25 +1460,32 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
                 refreshed = True
                 try:
                     fresh = await c.balance()
-                    real = min(real * 0.98, fresh * SAFETY * float(lev) / (1 + FEE_RESERVE * float(lev)))
+                    real = min(real * 0.98, float(filled[0]) * price          # phan da vao + phan so du con lai mo duoc
+                               + fresh * SAFETY * float(lev) / (1 + FEE_RESERVE * float(lev)))
                 except Exception:
                     real *= 0.9
             else:
                 real *= 0.9
-            q2 = min(floor_step(D(real) / D(price), ins["step"]), ins["maxmkt"])
-            if q2 < ins["min"]:
+            q2 = floor_step(D(real) / D(price), ins["step"])
+            if q2 < ins["min"] or q2 - filled[0] < ins["min"]:
                 break
             qty = q2
             order["qty"] = fmt(qty)
             r = await place()
-        if r.get("retCode") == 0 and real < want0 - 0.01:
-            size_note = f" (giảm size còn {float(qty) * price:.0f} USDT vì {why})"
-        if r.get("retCode") != 0:
+        if r.get("retCode") != 0 and filled[0] <= 0:
             extra = f" | đặt đòn bẩy x{lev:g} lỗi: {lev_err}" if lev_err else ""
             return f"❌ {c.name}: vào lệnh lỗi: {r.get('retMsg')}{extra}"
-        if tries or rk or n_try[0] > 1:
+        if r.get("retCode") != 0:          # vao duoc 1 phan, phan con lai Bybit khong nhan nua
+            size_note = (f" (giảm size còn {float(filled[0]) * price:.0f} USDT — phần còn lại Bybit từ chối: "
+                         f"{str(r.get('retMsg'))[:90]})")
+        elif real < want0 - 0.01 or float(filled[0]) * price < want0 * 0.97:
+            size_note = f" (giảm size còn {float(filled[0]) * price:.0f} USDT vì {why})"
+        qty = filled[0]
+        if n_parts[0] > 1:
+            note += f" (chia {n_parts[0]} lệnh)"
+        if tries or rk or gk or n_try[0] > n_parts[0]:
             t_ack = time.time()        # phai gui lai -> tinh theo lan gui cuoi
-            order_stat["resend"] = order_stat.get("resend", 0) + n_try[0] - 1
+            order_stat["resend"] = order_stat.get("resend", 0) + n_try[0] - n_parts[0]
         order_ack["t"] = max(order_ack["t"], t_ack)
         lev_txt = "" if lazy else f"x{lev:g}"       # lazy: vao o don bay dang co san tren Bybit (xem o /status)
         if lev_err:                    # lenh da vao o don bay dang co san tren Bybit
@@ -2435,9 +2531,14 @@ def min_usdt(symbol, price):
 def order_hints(res, coin, symbol, price, tp, sl, source, allin):
     """Them dong 💡 huong dan cach sua cho cac loi thuong gap."""
     bad = " ".join(x for x in res if x.startswith("❌")).lower()
-    if not bad:
-        return []
     ins, H = instruments[symbol], []
+    okl = " ".join(x for x in res if x.startswith("✅"))
+    if "giảm size còn" in okl:
+        H.append("💡 Size đặt quá lớn so với số dư / mức đòn bẩy Bybit cho phép → tool đã tự hạ xuống size lớn nhất vào được (số thực tế ở từng acc phía trên).")
+    if re.search(r"\(chia \d+ lệnh\)", okl):
+        H.append(f"💡 Size vượt khối lượng tối đa cho 1 lệnh market của {symbol} (≈ {float(ins['maxmkt']) * price:,.0f} USDT) → tool đã tự chia thành nhiều lệnh nhỏ.")
+    if not bad:
+        return H
     base = symbol[:-4]
     if "size quá nhỏ" in bad or "minimum order value" in bad:
         mu = min_usdt(symbol, price)
@@ -2476,7 +2577,7 @@ def order_hints(res, coin, symbol, price, tp, sl, source, allin):
         H.append("💡 Tool đã tự đồng bộ lại giờ với Bybit: gửi lại lệnh sau vài giây.")
     if "max" in bad and "qty" in bad:
         H.append(f"💡 Vượt khối lượng tối đa cho 1 lệnh market của {symbol} ({fmt(ins['maxmkt'])} {base} ≈ {float(ins['maxmkt']) * price:,.0f} USDT): giảm size.")
-    if not H:
+    if not [h for h in H if "tool đã tự" not in h]:
         H.append("💡 Lỗi do Bybit trả về (dòng ❌ ở trên). Kiểm tra position mode là One-Way và acc là Unified Trading Account; nếu vẫn lỗi, chụp lại tin này để nhờ sửa.")
     return H
 
@@ -2589,15 +2690,42 @@ async def close_one(c, pct=100, plan=None, only=None, ack=None):
             return fmt(q), None
 
         async def order(p, qty):
+            """Dong qty; lon hon khoi luong toi da cua 1 lenh market -> chia thanh nhieu lenh bang nhau (nhu luc vao lenh)."""
             pos_dirty[c.name] = time.time()
-            body = {"category": "linear", "symbol": p["symbol"],
-                    "side": "Sell" if p["side"] == "Buy" else "Buy",
-                    "orderType": "Market", "qty": qty,
-                    "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"}
-            r, maybe = await ws_order(c, body)
-            if r is None:
-                r = await rest_order(c, body, maybe)
-            return r
+
+            async def one(q):
+                body = {"category": "linear", "symbol": p["symbol"],
+                        "side": "Sell" if p["side"] == "Buy" else "Buy",
+                        "orderType": "Market", "qty": q,
+                        "reduceOnly": True, "positionIdx": p["idx"], "orderLinkId": f"bbc{os.urandom(8).hex()}"}
+                r, maybe = await ws_order(c, body)
+                if r is None:
+                    r = await rest_order(c, body, maybe)
+                return r
+            ins_ = instruments.get(p["symbol"])
+            if not ins_ or D(str(qty)) <= ins_["maxmkt"]:
+                r = await one(qty)
+                if not ins_ or not qty_reject(r):
+                    return r
+            total, done, cap, bad = D(str(qty)), D(0), ins_["maxmkt"], None
+            for k in range(4):
+                if k or total <= cap:                      # Bybit bao 1 lenh qua lon -> chia nho hon nua
+                    cap = floor_step(min(cap, total - done) / 2, ins_["step"])
+                    if cap < ins_["min"]:
+                        break
+                parts, bad = split_qty(total - done, cap, ins_["step"], ins_["min"]), None
+                for i in range(0, len(parts), 5):
+                    rs = await asyncio.gather(*(one(fmt(q)) for q in parts[i:i + 5]))
+                    for q, x in zip(parts[i:i + 5], rs):
+                        if x.get("retCode") == 0:
+                            done += q
+                        elif bad is None:
+                            bad = x
+                    if bad:
+                        break
+                if bad is None or not qty_reject(bad):
+                    break
+            return bad or {"retCode": 0, "retMsg": "OK"}
         for p in list(plist):
             if only and p["symbol"] != only:
                 continue
@@ -5795,6 +5923,13 @@ def selftest():
     _l, _s = risk_plan("TSTUSDT", 30000, 580, 50, 50)          # so du 580: toi da ~ 580*0.95*20 o x20 (tran 20000*0.98)
     assert _l == 20 and 10000 < _s < 11020, (_l, _s)
     risk_tiers.pop("TSTUSDT")
+    assert split_qty(D("5000"), D("4000"), D("1"), D("1")) == [D("2500"), D("2500")]
+    assert split_qty(D("3000"), D("4000"), D("1"), D("1")) == [D("3000")]
+    _p = split_qty(D("10000.3"), D("3000"), D("0.1"), D("0.1"))
+    assert len(_p) == 4 and sum(_p) == D("10000.3") and max(_p) <= D("3000") and max(_p) - min(_p) <= D("0.1"), _p
+    assert qty_reject({"retCode": 10001, "retMsg": "The number of contracts exceeds maximum limit allowed: too large, order_qty:500 > max_qty:400"})
+    assert not qty_reject({"retCode": 110007, "retMsg": "ab not enough for new order"})
+    assert not qty_reject({"retCode": 110090, "retMsg": "The combined value of positions and orders has reached the limit of the current risk tier."})
     print("selftest ok", VERSION)
 
 

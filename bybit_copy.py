@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.9"
+VERSION = "1.39.10"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.39.10", ["Sửa lỗi báo nhầm: lệnh nhỏ trên coin có bước số lượng lớn (vd BTC bước 0.001 BTC ≈ vài chục USDT) bị ghi \"giảm size vì thiếu ký quỹ\" và 💡 \"size đặt quá lớn\" dù thực ra chỉ là làm tròn xuống theo bước của sàn. Lệnh vào vẫn đúng như trước, chỉ dòng ghi chú sai",
+                 "Khi size bị làm tròn xuống hơn 3% vì bước số lượng của coin, dòng 💡 giải thích rõ và gợi ý size để được thêm 1 bước"]),
     ("1.39.9", ["Rà soát toàn bộ đường vào lệnh. Bybit lỗi tạm thời (quá tải, quá tốc độ, đang xử lý, HTTP 5xx) → tool tự gửi lại đúng lệnh đó, cùng mã lệnh nên không bao giờ vào trùng",
                 "Bybit chỉ báo \"đã nhận lệnh\": tool hỏi lại xem lệnh khớp thật chưa; khớp thiếu (sổ lệnh mỏng, giá chạy quá biên độ) thì tự gửi bù tối đa 2 lần và báo số thực tế. Không gửi bù nếu position đã đủ hoặc vừa bị đóng",
                 "Thiếu ký quỹ: nhận thêm các mã lỗi của Bybit, giảm size tới 8 lượt (trước 4). Lỗi lạ: gửi lại 1 lần rồi giảm dần size. API key / quyền / coin bị khoá: báo lỗi ngay",
@@ -1695,6 +1697,7 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         #   loi vinh vien (API key, quyen, coin bi khoa): dung ngay, bao loi
         tries, want0, refreshed, rk, why, gk = 0, real, False, 0, "thiếu ký quỹ", 0
         bumped, lev_stuck = False, False
+        qty0 = qty                         # so luong dinh dat luc dau (da lam tron theo buoc cua san)
         while r.get("retCode") != 0 and not permanent(r):
             if short_margin(r):
                 if tries >= 8:
@@ -1812,8 +1815,10 @@ async def open_one(c, symbol, notional, tp, sl, price, allin=None, side="Buy"):
         if r.get("retCode") != 0:          # vao duoc 1 phan, phan con lai Bybit khong nhan nua
             size_note = (f" (giảm size còn {float(filled[0]) * price:.0f} USDT — phần còn lại Bybit từ chối: "
                          f"{str(r.get('retMsg'))[:90]})")
-        elif real < want0 - 0.01 or float(filled[0]) * price < want0 * 0.97:
+        elif filled[0] < qty0:             # that su vao it hon dinh dat (khong tinh phan lam tron theo buoc so luong cua san)
             size_note = f" (giảm size còn {float(filled[0]) * price:.0f} USDT vì {why})"
+        elif size_note:                    # da giam tu truoc khi gui (so du / don bay / bac rui ro): ghi con so THAT sau khi lam tron
+            size_note = re.sub(r"giảm size còn [\d.,]+ USDT", f"giảm size còn {float(filled[0]) * price:.0f} USDT", size_note, count=1)
         qty = filled[0]
         if n_parts[0] > 1:
             note += f" (chia {n_parts[0]} lệnh)"
@@ -2896,7 +2901,7 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         sg = ("+", "-") if side == "Buy" else ("-", "+")
         head = (f"{'📥' if side == 'Buy' else '📤'} [{source}] {side_vn(side)} {symbol} | size {round(notional, 2):g} USDT | "
                 f"TP {sg[0]}{tp:g}% | SL {sg[1]}{sl:g}% | {ms}ms")
-    res = list(res) + order_hints(res, cmd["coin"], symbol, price, tp, sl, source, allin)
+    res = list(res) + order_hints(res, cmd["coin"], symbol, price, tp, sl, source, allin, notional)
     log(head)
     for line in res:
         log(line)
@@ -2924,13 +2929,31 @@ def min_usdt(symbol, price):
     return math.ceil(float(q * px) * 100) / 100
 
 
-def order_hints(res, coin, symbol, price, tp, sl, source, allin):
+def round_hint(symbol, price, notional):
+    """San chi nhan so luong theo boi so cua 'buoc' (BTC: 0.001 BTC). Size USDT dat vao bi lam tron XUONG theo buoc do;
+    mat tren 3% thi giai thich ro va goi y size de duoc them 1 buoc. -> dong goi y hoac None"""
+    ins = instruments[symbol]
+    step, px, base = ins["step"], D(str(price)), symbol[:-4]
+    q = floor_step(D(str(notional)) / px, step)
+    got = float(q * px)
+    if q <= 0 or got >= float(notional) * 0.97:
+        return None
+    more = math.ceil(float((q + step) * px) * 1.005)       # +0.5% du phong gia nhich
+    return (f"💡 {base} chỉ đặt được theo bội số {fmt(step)} {base} (≈ {float(step * px):,.2f} USDT) nên {notional:g} USDT được làm tròn "
+            f"xuống {fmt(q)} {base} ≈ {got:,.2f} USDT. Muốn {fmt(q + step)} {base} thì đặt khoảng {more:g} USDT.")
+
+
+def order_hints(res, coin, symbol, price, tp, sl, source, allin, notional=None):
     """Them dong 💡 huong dan cach sua cho cac loi thuong gap."""
     bad = " ".join(x for x in res if x.startswith("❌")).lower()
     ins, H = instruments[symbol], []
     okl = " ".join(x for x in res if x.startswith("✅"))
     if "giảm size còn" in okl:
         H.append("💡 Size đặt quá lớn so với số dư / mức đòn bẩy Bybit cho phép → tool đã tự hạ xuống size lớn nhất vào được (số thực tế ở từng acc phía trên).")
+    elif okl and notional and not allin:
+        rh = round_hint(symbol, price, notional)
+        if rh:
+            H.append(rh)
     if re.search(r"\(chia \d+ lệnh\)", okl):
         H.append(f"💡 Size vượt khối lượng tối đa cho 1 lệnh market của {symbol} (≈ {float(ins['maxmkt']) * price:,.0f} USDT) → tool đã tự chia thành nhiều lệnh nhỏ.")
     if not bad:
@@ -6389,6 +6412,15 @@ def selftest():
     assert risk_reject(E(110090, "Order placement failed as your position may exceed the max limit.")) and server_err(E(10000, "Server Timeout"))
     assert unsure(E(-1, "mạng tới Bybit lỗi: TimeoutError")) and unsure(E(10016, "Server error.")) and not unsure(E(10006, "Too many visits!"))
     assert not unsure(E(110007, "ab not enough for new order")) and permanent(E(UNSURE, "x")) and not permanent(E(-1, "mạng tới Bybit lỗi"))
+    instruments["TBTCUSDT"] = {"tick": D("0.1"), "step": D("0.001"), "min": D("0.001"), "maxlev": 100.0, "maxmkt": D("100"), "minval": 5}
+    _h = round_hint("TBTCUSDT", 42505.67, 100)
+    assert _h and "0.001 TBTC" in _h and "0.002 TBTC" in _h and "85.01" in _h and "0.003 TBTC" in _h and "129 USDT" in _h, _h
+    assert round_hint("TBTCUSDT", 42505.67, 5000) is None and round_hint("TBTCUSDT", 42505.67, 85.1) is None
+    _r = ["✅ Acc1: Short TBTCUSDT ~85.01 USDT"]
+    assert any("bội số" in x for x in order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 100))
+    assert not any("quá lớn" in x for x in order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 100))
+    assert order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 5000) == []
+    instruments.pop("TBTCUSDT")
     print("selftest ok", VERSION)
 
 

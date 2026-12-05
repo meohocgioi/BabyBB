@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.39.10"
+VERSION = "1.40.0"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.40.0", ["Gõ thiếu /buy, /sell, /buyall, /sellall: bot nói rõ thiếu gì (coin, size, TP/SL) và hiện nút ✏️ Điền …. Gõ phần còn thiếu vào ô chat (hoặc bấm nút rồi gõ) là vào lệnh ngay, không phải gõ lại cả lệnh. Vd /buy btc 3 2 → thiếu size; /buy 100 3 2 → thiếu coin",
+                "Lệnh đang điền dở hết hạn sau 2 phút; gõ lệnh khác thì tự huỷ. Sai kiểu khác (thừa số, ký tự lạ) vẫn báo cú pháp như cũ"]),
     ("1.39.10", ["Sửa lỗi báo nhầm: lệnh nhỏ trên coin có bước số lượng lớn (vd BTC bước 0.001 BTC ≈ vài chục USDT) bị ghi \"giảm size vì thiếu ký quỹ\" và 💡 \"size đặt quá lớn\" dù thực ra chỉ là làm tròn xuống theo bước của sàn. Lệnh vào vẫn đúng như trước, chỉ dòng ghi chú sai",
                  "Khi size bị làm tròn xuống hơn 3% vì bước số lượng của coin, dòng 💡 giải thích rõ và gợi ý size để được thêm 1 bước"]),
     ("1.39.9", ["Rà soát toàn bộ đường vào lệnh. Bybit lỗi tạm thời (quá tải, quá tốc độ, đang xử lý, HTTP 5xx) → tool tự gửi lại đúng lệnh đó, cùng mã lệnh nên không bao giờ vào trùng",
@@ -1921,6 +1923,7 @@ def cc_prompt_blocks(info, warn=None):
 
 async def cc_ask(chat, warn=None, min_btn=False, symbol=None):
     """Gui bang mini + o nhap size (force reply)."""
+    fill_drop(chat)                        # dang dien do 1 lenh vao -> huy: tu gio so go vao la size DONG
     info = cc_info(symbol or (live.get("cc") or {}).get("symbol"))
     if not info:
         live.pop("cc", None)
@@ -2498,6 +2501,7 @@ async def trail_native(c, p, rate, act, px):
 
 
 async def trail_ask(chat, sym, warn=None):
+    fill_drop(chat)                        # dang dien do 1 lenh vao -> huy: tu gio so go vao la cua Trailing
     info = cc_info(sym)
     if not info:
         return send(chat, "Không có position nào đang mở.")
@@ -2642,6 +2646,7 @@ def ctp_parse(txt):
 
 
 async def ctp_ask(chat, sym, warn=None):
+    fill_drop(chat)                        # dang dien do 1 lenh vao -> huy: tu gio so go vao la TP SL cua position
     pos = acc_positions(sym)
     if not pos:
         return send(chat, "Không có position nào đang mở.")
@@ -3915,6 +3920,166 @@ def parse_buy(text):
     return b if b["size"] > 0 else None
 
 
+# ---- /buy /sell /buyall /sellall go THIEU -> bot noi ro thieu gi, hien nut + cho go phan con thieu, du thi vao lenh ngay
+FILL_TTL = 120             # giay: lenh dang dien do qua 2 phut thi huy (gia da khac luc go lenh)
+FILL_PCT_MAX = 100         # coin + 2 so: so dau > 100 thi hieu la size (TP/SL tinh bang %, khong ai dat tren 100)
+NUM_RE = re.compile(r"^\d+(?:[.,]\d+)?$")
+COIN_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9]+$")
+FILL_LBL = {"coin": "coin", "size": "size", "tp": "TP", "sl": "SL"}
+FILL_EX = {"coin": "btc", "size": "1000", "tp": "5", "sl": "3"}
+
+
+def parse_partial(text):
+    """Lenh vao go THIEU -> {cmd, side, allin, coin, size, tp, sl, missing: [...], dropped}. None neu khong doan duoc
+    (sai kieu khac: thua so, ky tu la, coin khong dung ngay sau lenh, size = 0, thieu het) -> bao cu phap nhu cu.
+    Cach hieu: chu = coin (phai dung dau); 3 so = size tp sl; 2 so = tp sl (so dau > 100 thi la size + 1 so TP/SL bi bo);
+    1 so = size. /buyall, /sellall khong co size: 2 so = tp sl."""
+    parts = (text or "").strip().split()
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    if cmd not in ("/buy", "/sell", "/buyall", "/sellall"):
+        return None
+    allin = cmd.endswith("all")
+    toks = [t.lstrip("#") for t in parts[1:]]
+    coin = None
+    if toks and not NUM_RE.match(toks[0]):
+        if not COIN_RE.match(toks[0]):
+            return None
+        coin, toks = toks[0].upper(), toks[1:]
+    if any(not NUM_RE.match(t) for t in toks):
+        return None
+    nums = [float(t.replace(",", ".")) for t in toks]
+    p = {"cmd": cmd, "side": "Buy" if cmd in ("/buy", "/buyall") else "Sell", "allin": allin,
+         "coin": coin, "size": None, "tp": None, "sl": None, "dropped": None}
+    n = len(nums)
+    if allin:
+        if n > 2:
+            return None
+        if n == 2:
+            p["tp"], p["sl"] = nums
+        elif n == 1:
+            p["dropped"] = nums[0]
+    else:
+        if n > 3:
+            return None
+        if n == 3:
+            p["size"], p["tp"], p["sl"] = nums
+        elif n == 2 and nums[0] > FILL_PCT_MAX:
+            p["size"], p["dropped"] = nums
+        elif n == 2:
+            p["tp"], p["sl"] = nums
+        elif n == 1:
+            p["size"] = nums[0]
+        if p["size"] is not None and p["size"] <= 0:
+            return None
+    need = ["coin"] + ([] if allin else ["size"]) + ["tp", "sl"]
+    p["missing"] = [k for k in need if p[k] is None]
+    if not p["missing"] or len(p["missing"]) == len(need):
+        return None
+    return p
+
+
+def fill_names(miss):
+    """['size'] -> 'size' · ['tp','sl'] -> 'TP và SL' · ['size','tp','sl'] -> 'size, TP và SL'"""
+    names = [FILL_LBL[k] for k in miss]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " và " + names[-1]
+
+
+def fill_format(miss):
+    return " ".join(k for k in miss)
+
+
+def fill_example(p):
+    return " ".join(FILL_EX[k] for k in p["missing"])
+
+
+def fill_line(p, v=None):
+    """Mo ta lenh theo nhung gi da co, vd 'Long BTC · 100 USDT · TP +3% · SL -2%' (v = gia tri sau khi dien)."""
+    v = v or p
+    sg = ("+", "-") if p["side"] == "Buy" else ("-", "+")
+    bits = [f"{side_vn(p['side'])}" + (f" {v['coin']}" if v.get("coin") else "")]
+    if p["allin"]:
+        bits.append("toàn bộ vốn")
+    elif v.get("size") is not None:
+        bits.append(f"{v['size']:g} USDT")
+    if v.get("tp") is not None:
+        bits.append(f"TP {sg[0]}{v['tp']:g}%")
+    if v.get("sl") is not None:
+        bits.append(f"SL {sg[1]}{v['sl']:g}%")
+    return " · ".join(bits)
+
+
+def fill_apply(p, text):
+    """Ghep cau tra loi vao lenh dang thieu -> ({coin, size, tp, sl}, None) hoac (None, ly do chua dung)."""
+    toks = [t.lstrip("#") for t in re.sub(r"(?i)usdt|%", " ", text or "").split()]
+    miss = p["missing"]
+    if len(toks) != len(miss):
+        return None, f"Cần gõ đúng {len(miss)} phần: {fill_format(miss)} — vd {fill_example(p)}"
+    out = {k: p[k] for k in ("coin", "size", "tp", "sl")}
+    for k, t in zip(miss, toks):
+        if k == "coin":
+            if not COIN_RE.match(t):
+                return None, f"Coin phải là tên coin — vd {fill_example(p)}"
+            out["coin"] = t.upper()
+        elif not NUM_RE.match(t):
+            return None, f"{FILL_LBL[k]} phải là số — vd {fill_example(p)}"
+        else:
+            out[k] = float(t.replace(",", "."))
+    if not p["allin"] and not out["size"] > 0:
+        return None, "Size phải lớn hơn 0"
+    return out, None
+
+
+def fill_blocks(p, warn=None):
+    sg = ("+", "-") if p["side"] == "Buy" else ("-", "+")
+    none = "— chưa điền"
+    rows = [["Lệnh", B(f"{side_vn(p['side'])} ({p['cmd']})")],
+            ["Coin", B(p["coin"]) if p["coin"] else none],
+            ["Size", "toàn bộ vốn, đòn bẩy max" if p["allin"] else (B(f"{p['size']:g} USDT") if p["size"] is not None else none)],
+            ["TP", f"{sg[0]}{p['tp']:g}%" if p["tp"] is not None else none],
+            ["SL", f"{sg[1]}{p['sl']:g}%" if p["sl"] is not None else none]]
+    ex = fill_example(p)
+    how = [[ex, fill_line(p, fill_apply(p, ex)[0])]]
+    if p.get("dropped") is not None and not warn:
+        warn = f"Mới có 1 số cho TP/SL ({p['dropped']:g}) nên tool không biết đó là TP hay SL — gõ lại cả hai"
+    note = (f"Gõ {fill_format(p['missing'])} vào ô chat, hoặc bấm nút bên dưới. "
+            f"Hết hạn sau {FILL_TTL // 60} phút; gõ lệnh khác để huỷ.")
+    return prompt_blocks(f"✏️ {p['cmd']}: bạn chưa điền {fill_names(p['missing'])}", rows, how, note, warn)
+
+
+def fill_drop(chat):
+    """Huy lenh dang dien do + xoa cac tin hoi cua no."""
+    live.pop("fill", None)
+    if (cfg.get("msg_track") or {}).get("fill", {}).get("mids"):
+        track_new("fill", chat)
+
+
+async def fill_ask(chat, p, warn=None):
+    """Lenh go thieu: bao thieu gi + nut de dien. Tu luc nay (trong FILL_TTL giay) tin chu ke tiep = phan con thieu."""
+    drop_inputs(chat)                      # o nhap khac dang cho (Close Custom Size, Custom TP-SL, Trailing): huy, tranh nham so
+    kb = {"inline_keyboard": [[{"text": f"✏️ Điền {fill_names(p['missing'])}", "callback_data": "fill"}]]}
+    text = ((f"⚠️ {warn}\n" if warn else "") + f"✏️ {p['cmd']}: bạn chưa điền {fill_names(p['missing'])}\n"
+            f"Đang có: {fill_line(p)}\n"
+            f"Gõ {fill_format(p['missing'])} vào ô chat (vd {fill_example(p)}) hoặc bấm nút bên dưới. Hết hạn sau {FILL_TTL // 60} phút.")
+    mid, _ = await _send_rich(chat, text, fill_blocks(p, warn), kb)
+    live["fill"] = {**p, "t": p.get("t") or time.time(), "chat": str(chat), "mids": [mid]}
+    track_new("fill", chat, mid)
+
+
+async def fill_answer(chat, f, text):
+    """Nguoi dung go phan con thieu -> du thi vao lenh ngay, chua dung thi hoi lai."""
+    out, err = fill_apply(f, text)
+    if err:
+        return await fill_ask(chat, f, err)
+    fill_drop(chat)
+    cmd, side = f["cmd"], f["side"]
+    if f["allin"]:
+        log(f"🛒 {cmd} {out['coin']} {out['tp']:g} {out['sl']:g} (từ Telegram, điền phần thiếu)")
+        await execute_order(out["coin"], 0, out["tp"], out["sl"], cmd, allin=("max",), side=side)
+    else:
+        log(f"🛒 {cmd} {out['coin']} {out['size']:g} {out['tp']:g} {out['sl']:g} (từ Telegram, điền phần thiếu)")
+        await execute_order(out["coin"], out["size"], out["tp"], out["sl"], cmd, side=side)
+
+
 botst = {"ok": False, "err": "", "last": 0, "name": "", "token": ""}
 BOT_MAX_AGE = 120      # bo qua lenh bot cu hon 120s (vd gui luc tool dang tat)
 
@@ -4305,6 +4470,18 @@ async def handle_callback(cq):
             return await answer()
         await answer("Đang tải…")
         return await per_edit((cq.get("message") or {}).get("chat", {}).get("id") or cfg["bot_owner_id"], mid, kind)
+    if data == "fill":                         # lenh go thieu: bam nut -> mo o nhap cho phan con thieu
+        chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or cfg["bot_owner_id"]
+        f = live.get("fill")
+        if not f or time.time() - f["t"] >= FILL_TTL or mid not in f.get("mids", ()):
+            asyncio.create_task(bot_api("editMessageReplyMarkup", _quiet=True, chat_id=chat, message_id=mid))
+            return await answer(f"Hết hạn ({FILL_TTL // 60} phút) — gõ lại lệnh đầy đủ", True)
+        await answer()
+        m2, _ = await _send(chat, f"✏️ Gõ {fill_format(f['missing'])} cho lệnh {fill_line(f)}:",
+                            {"force_reply": True, "input_field_placeholder": f"{fill_format(f['missing'])} — vd {fill_example(f)}"})
+        f["mids"].append(m2)
+        track_add("fill", chat, m2)
+        return
     if data.startswith("om:"):
         try:
             _, sd, coin, tp, sl, ts = data.split(":")
@@ -5898,9 +6075,12 @@ def spawn(coro):
 
 def is_fast_update(u):
     """Tin nay la lenh vao / dong (bot: /buy /sell /buyall /sellall /close; kenh: 'm #coin ...')?"""
-    w = ((u.get("message") or {}).get("text") or "").strip().split()[0:1]
+    txt = ((u.get("message") or {}).get("text") or "").strip()
+    w = txt.split()[0:1]
     if w and w[0].split("@")[0].lower() in FAST_CMDS:
         return True
+    if txt and not txt.startswith("/") and live.get("fill") and time.time() - live["fill"]["t"] < FILL_TTL:
+        return True                        # phan con thieu cua lenh vao dang dien do
     cp = u.get("channel_post") or {}
     return bool(cp and parse_command(cp.get("text") or ""))
 
@@ -6011,6 +6191,16 @@ async def handle_update(u):
             if chat != str(cfg["bot_owner_id"]).strip():
                 send(chat, f"Chat ID của bạn: {chat}\nNhập số này vào ô 'Chat ID chủ bot' trên tool.")
                 return
+            fill = live.get("fill")
+            if fill and cmd.startswith("/"):
+                fill_drop(chat)                    # go lenh khac (ke ca go lai lenh day du) -> huy lenh dang dien do
+            elif fill and time.time() - fill["t"] >= FILL_TTL:
+                fill_drop(chat)
+                send(chat, f"⌛ Lệnh {fill['cmd']} đang điền dở đã quá {FILL_TTL // 60} phút nên bị huỷ. Gõ lại lệnh đầy đủ.")
+                return
+            elif fill and (m.get("text") or "").strip():
+                await fill_answer(chat, fill, m.get("text"))
+                return
             ctr = live.get("ctr")
             if ctr and not cmd.startswith("/") and time.time() - ctr["t"] < CTP_TTL and \
                     all(not live.get(k) or ctr["t"] >= live[k]["t"] for k in ("ctp", "cc")):
@@ -6092,6 +6282,10 @@ async def handle_update(u):
                     reply = f"Đòn bẩy hiện tại: {lev_label()}\nDùng: /lev auto (tự chọn theo size), /lev 10 (từ 1 đến 200) hoặc /lev max"
             elif cmd in ("/buyall", "/sellall"):
                 a = parse_allin(m.get("text") or "")
+                part = None if a else parse_partial(m.get("text") or "")
+                if part:                           # go thieu: bao thieu gi + nut de dien
+                    await fill_ask(chat, part)
+                    return
                 if not a and cmd == "/buyall":
                     reply = ("Sai cú pháp. Dùng: /buyall #coin tp sl\n"
                              "Ví dụ: /buyall #evaa 10 2 → Long EVAAUSDT toàn bộ vốn ở đòn bẩy max, TP +10%, SL -2%")
@@ -6128,6 +6322,10 @@ async def handle_update(u):
                 return
             elif cmd in ("/buy", "/sell"):
                 b = parse_buy(m.get("text") or "")
+                part = None if b else parse_partial(m.get("text") or "")
+                if part:                           # go thieu: bao thieu gi + nut de dien
+                    await fill_ask(chat, part)
+                    return
                 if not b and cmd == "/buy":
                     reply = ("Sai cú pháp. Dùng: /buy #coin size tp sl\n"
                              "Ví dụ: /buy #eth 1000 10 2 → Long ETHUSDT 1000 USDT, TP +10%, SL -2%")
@@ -6412,6 +6610,24 @@ def selftest():
     assert risk_reject(E(110090, "Order placement failed as your position may exceed the max limit.")) and server_err(E(10000, "Server Timeout"))
     assert unsure(E(-1, "mạng tới Bybit lỗi: TimeoutError")) and unsure(E(10016, "Server error.")) and not unsure(E(10006, "Too many visits!"))
     assert not unsure(E(110007, "ab not enough for new order")) and permanent(E(UNSURE, "x")) and not permanent(E(-1, "mạng tới Bybit lỗi"))
+    _p = parse_partial("/buy btc 3 2")
+    assert _p and _p["missing"] == ["size"] and (_p["coin"], _p["tp"], _p["sl"]) == ("BTC", 3, 2) and _p["side"] == "Buy"
+    assert fill_apply(_p, "100") == ({"coin": "BTC", "size": 100.0, "tp": 3.0, "sl": 2.0}, None)
+    assert fill_apply(_p, "100 usdt")[0]["size"] == 100 and fill_apply(_p, "abc")[1] and fill_apply(_p, "100 5")[1] and fill_apply(_p, "0")[1]
+    _p = parse_partial("/sell 100 3 2")
+    assert _p and _p["missing"] == ["coin"] and (_p["size"], _p["tp"], _p["sl"]) == (100, 3, 2) and _p["side"] == "Sell"
+    assert fill_apply(_p, "#eth")[0]["coin"] == "ETH" and fill_apply(_p, "btcusdt")[0]["coin"] == "BTC" and fill_apply(_p, "123")[1]
+    _p = parse_partial("/buy #eth 1000 5")
+    assert _p["missing"] == ["tp", "sl"] and _p["size"] == 1000 and _p["dropped"] == 5 and fill_apply(_p, "5 3")[0]["sl"] == 3
+    assert parse_partial("/buy btc 100")["missing"] == ["tp", "sl"] and parse_partial("/buy btc")["missing"] == ["size", "tp", "sl"]
+    assert parse_partial("/buy 3 2")["missing"] == ["coin", "size"] and fill_apply(parse_partial("/buy 3 2"), "btc 100")[0]["size"] == 100
+    assert parse_partial("/buyall 10 2")["missing"] == ["coin"] and parse_partial("/sellall evaa")["missing"] == ["tp", "sl"]
+    for _t in ("/buy", "/buy btc 100 3 2", "/buy btc 100 3 2 1", "/buy btc eth 3 2", "/buy 100 btc 3 2", "/buy btc -3 2", "/buy btc 0 3 2",
+               "/buyall btc 1 2 3", "/buyall", "/status btc 3 2", "/buy b$tc 3 2"):
+        assert parse_partial(_t) is None, _t
+    assert fill_names(["size"]) == "size" and fill_names(["tp", "sl"]) == "TP và SL" and fill_names(["size", "tp", "sl"]) == "size, TP và SL"
+    assert fill_line(parse_partial("/sell btc 3 2")) == "Short BTC · TP -3% · SL +2%"
+    assert fill_blocks(parse_partial("/buy btc 3 2")) and fill_blocks(parse_partial("/buyall 10 2")) and fill_blocks(parse_partial("/buy eth 1000 5"))
     instruments["TBTCUSDT"] = {"tick": D("0.1"), "step": D("0.001"), "min": D("0.001"), "maxlev": 100.0, "maxmkt": D("100"), "minval": 5}
     _h = round_hint("TBTCUSDT", 42505.67, 100)
     assert _h and "0.001 TBTC" in _h and "0.002 TBTC" in _h and "85.01" in _h and "0.003 TBTC" in _h and "129 USDT" in _h, _h

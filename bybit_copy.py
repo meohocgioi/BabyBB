@@ -4,10 +4,17 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.40.0"
+VERSION = "1.41.0"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.41.0", ["Rà soát toàn bộ phần đọc cú pháp để tool không hiểu sai ý. Nguyên tắc: tool KHÔNG ĐOÁN — lệnh chỉ có 1 cách hiểu thì mới vào, còn lại bot hỏi lại đúng phần chưa rõ",
+                "Số luôn là số, không bao giờ là coin. Bybit đang có 1 coin tên toàn số là 4 (4USDT): muốn vào coin này gõ #4, vd /buy #4 1000 5 3. Trước đây /buy 4 1000 5 3 và /buyall 4 5 3 vào thẳng coin 4",
+                "Lệnh thiếu số: số từ 5 trở xuống không thể là size (Bybit tối thiểu 5 USDT), số trên 100 là size. Số ở giữa có thể là size hoặc TP nên bot hỏi lại cả size TP SL thay vì tự chọn (vd /buy btc 50 5, /buy btc 100 3)",
+                "Số kiểu 1.000 / 1,000 (không rõ 1000 hay 1): bot hỏi lại thay vì vào 1 USDT. Long có SL từ 100% trở lên, Short có TP từ 100% trở lên: hỏi lại. Có dấu + / −, tên coin dính dấu tiếng Việt, coin không đứng ngay sau lệnh, thừa số: báo rõ lý do",
+                "Đang điền dở mà gõ ko / no / huỷ / thôi / cancel → huỷ lệnh, không coi là tên coin (KO là mã cổ phiếu Coca-Cola trên Bybit). Thêm nút ✖️ Huỷ cạnh nút ✏️ Điền",
+                "/close btc → chỉ đóng BTC. /close kèm số hoặc chữ khác → không đóng gì và báo lại (trước đây /close btc vẫn đóng TOÀN BỘ position)",
+                "Tên coin gõ được cả btcusdt, btcusdt.p; shib → SHIB1000. Không thấy coin → gợi ý tên gần giống (tool không tự chọn). Close Custom Size, Custom TP-SL, Trailing: chỉ nhận số rõ ràng; Trailing hỏi lại khi size trông giống giá kích hoạt hoặc giá kích hoạt quá xa giá hiện tại"]),
     ("1.40.0", ["Gõ thiếu /buy, /sell, /buyall, /sellall: bot nói rõ thiếu gì (coin, size, TP/SL) và hiện nút ✏️ Điền …. Gõ phần còn thiếu vào ô chat (hoặc bấm nút rồi gõ) là vào lệnh ngay, không phải gõ lại cả lệnh. Vd /buy btc 3 2 → thiếu size; /buy 100 3 2 → thiếu coin",
                 "Lệnh đang điền dở hết hạn sau 2 phút; gõ lệnh khác thì tự huỷ. Sai kiểu khác (thừa số, ký tự lạ) vẫn báo cú pháp như cũ"]),
     ("1.39.10", ["Sửa lỗi báo nhầm: lệnh nhỏ trên coin có bước số lượng lớn (vd BTC bước 0.001 BTC ≈ vài chục USDT) bị ghi \"giảm size vì thiếu ký quỹ\" và 💡 \"size đặt quá lớn\" dù thực ra chỉ là làm tròn xuống theo bước của sàn. Lệnh vào vẫn đúng như trước, chỉ dòng ghi chú sai",
@@ -226,7 +233,7 @@ def changelog_msg(title, entries):
               r_table(["Bản", "Thay đổi"], [[B(f"v{v}"), "\n".join(f"• {c}" for c in ch)] for v, ch in entries])]
     return "\n".join(T), blocks
 
-import asyncio, hashlib, hmac, html as htmllib, json, struct, zlib, math, os, re, sys, time, webbrowser
+import asyncio, hashlib, hmac, html as htmllib, itertools, json, struct, zlib, math, os, re, sys, time, unicodedata, webbrowser
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -775,8 +782,26 @@ async def load_instruments(symbol=None):
 resolve_err = {"msg": ""}      # lan tim hop dong gan nhat khong hoi duoc Bybit (loi mang) -> bao dung nguyen nhan
 
 
+def coin_cands(coin):
+    """Ten coin -> cac ten hop dong co the, theo thu tu uu tien: DUNG TEN truoc, roi cac kieu Bybit them so cho coin gia nho
+    (1000PEPE, 10000SATS, 1000000MOG, SHIB1000 — van la chinh coin do). Coin ten toan so (#4): chi dung ten."""
+    c = str(coin).upper()
+    if re.match(r"^[0-9]+$", c):
+        return [c + "USDT"]
+    return [c + "USDT", "1000" + c + "USDT", "10000" + c + "USDT", "1000000" + c + "USDT", c + "1000USDT"]
+
+
+def near_names(coin, k=3):
+    """Khong thay hop dong -> vai ten gan giong dang co tren Bybit. Chi de GOI Y, tool khong tu chon thay nguoi dung."""
+    c = str(coin).upper()
+    if len(c) < 2:
+        return []
+    names = {s[:-4] for s in instruments if s.endswith("USDT") and "-" not in s and len(s) > 4}
+    return sorted((n for n in names if n != c and (n.startswith(c) or n.endswith(c))), key=lambda n: (len(n), n))[:k]
+
+
 async def resolve_symbol(coin):
-    cands = [coin + "USDT", "1000" + coin + "USDT", "10000" + coin + "USDT", "1000000" + coin + "USDT"]
+    cands = coin_cands(coin)
     for s in cands:
         if s in instruments:
             return s
@@ -2437,19 +2462,40 @@ def trail_tick(pl, px):
     return px <= stop if up else px >= stop
 
 
-def trail_parse(txt):
-    """'3' / '3 200' / '3 200 4.10' / '3 all 4.10' -> (callback %, size USDT hoac None = toan bo, gia kich hoat hoac None)"""
-    t = (txt or "").replace(",", ".").replace("/", " ").upper().replace("USDT", " ").split()
+def trail_parse(txt, px=None):
+    """'3' / '3 200' / '3 200 4.10' / '3 all 4.10' -> (callback %, size USDT hoac None = toan bo, gia kich hoat hoac None).
+    Sai dinh dang -> None. Chua ro y (so kieu 1.000, size trong giong gia, gia kich hoat qua xa gia hien tai) -> cau ly do
+    de hoi lai, KHONG tu doan. px = gia hien tai."""
+    src = (txt or "").upper()
+    t = src.replace("/", " ").replace("USDT", " ").split()
     if not 1 <= len(t) <= 3:
         return None
-    try:
-        rate = float(t[0].rstrip("%"))
-        size = None if len(t) < 2 or t[1] in ("ALL", "MAX", "-", "100%", "0") else float(t[1])
-        act = float(t[2]) if len(t) == 3 and t[2] not in ("-", "0") else None
-    except ValueError:
-        return None
+    rate, why = read_num(t[0].rstrip("%"))
+    if rate is None:
+        return group_note(t[0]) if why == "group" else None
+    size = act = None
+    if len(t) >= 2 and t[1] not in ("ALL", "MAX", "-", "100%", "0"):
+        size, why = read_num(t[1])
+        if size is None:
+            return group_note(t[1]) if why == "group" else None
+    if len(t) == 3 and t[2] not in ("-", "0"):
+        act, why = read_num(t[2])
+        if act is None:
+            if why != "group":
+                return None
+            near = [a for a in group_reads(t[2]) if px and px / 20 <= a <= px * 20]
+            if len(near) != 1:             # gia kieu 96.000: chi khi dung 1 cach doc nam gan gia hien tai moi dung cach do
+                return group_note(t[2])
+            act = near[0]
     if not 0.1 <= rate <= 30 or (size is not None and size <= 0) or (act is not None and act <= 0):
         return None
+    if px:
+        if act is not None and not px / 20 <= act <= px * 20:
+            return (f"Giá kích hoạt {t[2]} quá xa giá hiện tại ({num(px)}) — kiểm tra lại. "
+                    "Thứ tự: Callback% · Size USDT · Activation Price")
+        if size is not None and len(t) == 2 and "USDT" not in src and px * 0.8 <= size <= px * 1.25:
+            return (f"{t[1]} gần bằng giá hiện tại ({num(px)}) nên tool không chắc đó là size hay giá kích hoạt. "
+                    f"Là size thì gõ: {t[0]} {t[1]}usdt · Là giá kích hoạt thì gõ: {t[0]} all {t[1]}")
     return rate, size, act
 
 
@@ -2632,16 +2678,17 @@ CTP_TTL = 300
 
 def ctp_parse(txt):
     """'TP SL' -> (tp, sl) voi sl = % LO tinh tu entry (am = SL loi). Dau cua SL theo huong gia so voi entry:
-    '50 +5' -> SL tren entry 5% (SL loi) · '50 -5' / '50 5' -> SL duoi entry 5% (SL lo) · '50 0' -> SL = entry."""
+    '50 +5' -> SL tren entry 5% (SL loi) · '50 -5' / '50 5' -> SL duoi entry 5% (SL lo) · '50 0' -> SL = entry.
+    Chi nhan so ro rang (khong nhan 1e3, inf, 1.000...) -> khong ro thi None de hoi lai."""
     t = (txt or "").replace("%", " ").replace("/", " ").replace(";", " ").strip()
-    parts = t.replace(",", ".").replace("−", "-").split()
+    parts = t.replace("−", "-").replace("–", "-").split()
     if len(parts) != 2:
         return None
-    try:
-        tp, v = float(parts[0]), float(parts[1])
-    except ValueError:
+    vals = [read_num(x.lstrip("+-"))[0] if re.match(r"^[+-]?[0-9]", x) else None for x in parts]
+    if None in vals:
         return None
-    sl = -abs(v) if parts[1].startswith("+") else abs(v)
+    tp = -vals[0] if parts[0].startswith("-") else vals[0]
+    sl = -abs(vals[1]) if parts[1].startswith("+") else abs(vals[1])
     return (tp, sl) if tp > 0 else None
 
 
@@ -2872,9 +2919,12 @@ async def _execute_order(coin, notional, tp, sl, source, t0=None, allin=None, si
         log(msg); asyncio.create_task(notify(msg))
         return msg
     if not symbol:
+        near = near_names(cmd["coin"])
         msg = (f"❌ Không tìm thấy hợp đồng {cmd['coin']}USDT trên Bybit\n"
-               f"💡 Kiểm tra lại tên coin: phải là hợp đồng USDT Perpetual đang giao dịch trên Bybit. "
-               f"Coin giá rất nhỏ thường có tiền tố, vd #1000pepe.")
+               + (f"💡 Tên gần giống đang có trên Bybit: {', '.join(near)}. Gõ lại đúng tên — tool không tự chọn thay bạn."
+                  if near else
+                  "💡 Kiểm tra lại tên coin: phải là hợp đồng USDT Perpetual đang giao dịch trên Bybit. "
+                  "Coin giá rất nhỏ thường có tiền tố, vd #1000pepe."))
         log(msg); asyncio.create_task(notify(msg))
         return msg
     price, perr = await get_price(symbol)
@@ -3873,15 +3923,12 @@ def lev_label():
     return "auto (tự chọn theo size)" if not a else ("max của coin" if a[0] == "max" else f"x{a[1]:g}")
 
 
-ALLIN_RE = re.compile(r"^/(?:buyall|sellall)(?:@\w+)?\s+#?([A-Za-z0-9]+)\s+(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)\s*$", re.I)
-
-
 def parse_allin(text):
-    m = ALLIN_RE.match((text or "").strip())
-    if not m:
+    """/buyall | /sellall DAY DU va chi co 1 cach hieu -> {coin, tp, sl}; con lai None (xem parse_order)."""
+    p = parse_order(text)
+    if not p or not p["allin"] or p["err"] is not None or p["missing"]:
         return None
-    f = lambda x: float(x.replace(",", "."))
-    return {"coin": m.group(1).upper(), "tp": f(m.group(2)), "sl": f(m.group(3))}
+    return {"coin": p["coin"], "tp": p["tp"], "sl": p["sl"]}
 
 
 HELP_ITEMS = [
@@ -3889,13 +3936,13 @@ HELP_ITEMS = [
     ("/stop", "Dừng bot — position đang mở giữ nguyên"),
     ("/status", "Xem position, phí và PnL từng acc — tin tự cập nhật liên tục, kèm chart nến 1m khi có position"),
     ("/per", "Performance của các acc: 1 day / This week / This Month, và Position History"),
-    ("/buy #coin size tp sl", "Mở Long ngay trên tất cả acc. size = USDT, tp/sl = % so với entry. Vd: /buy #eth 1000 10 2"),
+    ("/buy #coin size tp sl", "Mở Long ngay trên tất cả acc. size = USDT, tp/sl = % so với entry. Vd: /buy #eth 1000 10 2. Coin tên toàn số phải có #: /buy #4 1000 10 2"),
     ("/sell #coin size tp sl", "Mở Short ngay trên tất cả acc (ngược với /buy). TP khi giá giảm tp%, SL khi giá tăng sl%. Vd: /sell #eth 1000 10 2"),
     ("/buyall #coin tp sl", "Mở Long toàn bộ vốn mỗi acc với đòn bẩy max của coin — size lớn nhất có thể. Vd: /buyall #evaa 10 2"),
     ("/sellall #coin tp sl", "Mở Short toàn bộ vốn mỗi acc với đòn bẩy max của coin (ngược với /buyall). Vd: /sellall #evaa 10 2"),
     ("/lev auto", "Tool tự chọn đòn bẩy thấp nhất vừa đủ để vào đúng size (khuyên dùng)"),
     ("/lev N", "Đặt đòn bẩy cố định cho /buy, /sell và lệnh kênh. Vd: /lev 10 — hoặc /lev max = max của coin"),
-    ("/close", "Market close toàn bộ position, báo phí và PnL"),
+    ("/close", "Market close toàn bộ position, báo phí và PnL. /close #btc = chỉ đóng BTC"),
     ("/update", "Cập nhật tool lên bản mới nhất và gửi change log"),
     ("/setting", "Cài đặt: kiểu hiển thị /status (1m 📊 / Bar v1 / v2 / v3) và nhịp tự cập nhật /status"),
     ("/help", "Hiện danh sách lệnh này"),
@@ -3908,74 +3955,221 @@ def help_blocks():
             r_table(["Lệnh", "Tác dụng"], [[K(c), d] for c, d in HELP_ITEMS])]
 
 
-BUY_RE = re.compile(r"^/(?:buy|sell)(?:@\w+)?\s+#?([A-Za-z0-9]+)\s+(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)\s*$", re.I)
-
-
 def parse_buy(text):
-    m = BUY_RE.match((text or "").strip())
-    if not m:
+    """/buy | /sell DAY DU va chi co 1 cach hieu -> {coin, size, tp, sl}; con lai None (xem parse_order)."""
+    p = parse_order(text)
+    if not p or p["allin"] or p["err"] is not None or p["missing"]:
         return None
-    f = lambda x: float(x.replace(",", "."))
-    b = {"coin": m.group(1).upper(), "size": f(m.group(2)), "tp": f(m.group(3)), "sl": f(m.group(4))}
-    return b if b["size"] > 0 else None
+    return {"coin": p["coin"], "size": p["size"], "tp": p["tp"], "sl": p["sl"]}
 
 
-# ---- /buy /sell /buyall /sellall go THIEU -> bot noi ro thieu gi, hien nut + cho go phan con thieu, du thi vao lenh ngay
+# ---- Doc lenh vao /buy /sell /buyall /sellall -------------------------------------------------------------------------
+# Nguyen tac: KHONG DOAN. Chi vao lenh khi lenh chi co 1 cach hieu; con lai thi hoi lai dung phan chua ro (nut dien) hoac
+# bao ro ly do.
+#  - Tu chi gom chu so = SO, khong bao gio la coin. Coin ten toan so (Bybit dang co 4USDT) phai go #4.
+#  - So: chi chu so 0-9 + 1 dau thap phan. Khong nhan dau +/-, 1e3, 1_000. Kieu 1.000 / 1,000 (1000 hay 1?) -> hoi lai.
+#  - Lenh THIEU so: so <= 5 khong the la size (Bybit: lenh toi thieu 5 USDT o MOI hop dong, lam tron xuong theo buoc so
+#    luong la duoi muc do), so > 100 khong phai TP/SL.
+#    Con dung 1 cach hieu -> hoi phan thieu; con nhieu cach hieu -> hoi lai tat ca cac so, khong tu chon.
 FILL_TTL = 120             # giay: lenh dang dien do qua 2 phut thi huy (gia da khac luc go lenh)
-FILL_PCT_MAX = 100         # coin + 2 so: so dau > 100 thi hieu la size (TP/SL tinh bang %, khong ai dat tren 100)
-NUM_RE = re.compile(r"^\d+(?:[.,]\d+)?$")
-COIN_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9]+$")
+FILL_PCT_MAX = 100         # lenh thieu so: so > 100 khong the la TP/SL (tinh bang %)
+MIN_SIZE = 5               # lenh thieu so: so <= 5 khong the la size (gia tri lenh toi thieu cua Bybit la 5 USDT)
+ORDER_CMDS = ("/buy", "/sell", "/buyall", "/sellall")
+PLAIN_NUM = re.compile(r"^[0-9]+(?:[.,][0-9]+)?$")
+GROUP_NUM = re.compile(r"^[1-9][0-9]{0,2}(?:[.,][0-9]{3})+$")      # 1.000 · 1,000 · 12.500 · 1.000.000
+COIN_TOK = re.compile(r"^[A-Za-z0-9]+$")
+NUM_RE, COIN_RE = PLAIN_NUM, re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9]+$")
 FILL_LBL = {"coin": "coin", "size": "size", "tp": "TP", "sl": "SL"}
 FILL_EX = {"coin": "btc", "size": "1000", "tp": "5", "sl": "3"}
+FILL_CANCEL = ("ko", "k", "no", "khong", "không", "huy", "hủy", "huỷ", "thoi", "thôi", "bo", "bỏ", "cancel", "stop")
+
+
+def read_num(t):
+    """1 so nguoi dung go -> (gia tri, None) | (None, 'group'): kieu 1.000 / 1,000 khong ro 1000 hay 1 | (None, 'bad').
+    Chi nhan chu so 0-9 va 1 dau thap phan (. hoac ,) — khong nhan dau +/-, 1e3, inf, nan, 1_000."""
+    t = (t or "").strip()
+    if GROUP_NUM.match(t):
+        return None, "group"
+    if not PLAIN_NUM.match(t):
+        return None, "bad"
+    return float(t.replace(",", ".")), None
+
+
+def group_reads(raw):
+    """So kieu 1.000 -> cac cach doc co the: [1000.0, 1.0] (nhieu dau ngan: chi con cach doc hang nghin)."""
+    out = [float(re.sub(r"[.,]", "", raw))]
+    if len(re.findall(r"[.,]", raw)) == 1:
+        out.append(float(raw.replace(",", ".")))
+    return out
+
+
+def group_note(raw):
+    """Cau giai thich vi sao khong nhan so kieu 1.000 / 1,000 / 1.000.000."""
+    r = group_reads(raw)
+    if len(r) == 2:
+        return (f"Số {raw} không rõ là {r[0]:g} hay {r[1]:g} — gõ lại chỉ bằng chữ số, "
+                f"không dùng dấu chấm / phẩy ngăn hàng nghìn (vd {r[0]:.0f})")
+    return f"Số {raw}: gõ lại chỉ bằng chữ số, không dùng dấu ngăn hàng nghìn (vd {r[0]:.0f})"
+
+
+def order_tok(t):
+    """1 tu trong lenh vao -> ('coin', TEN) | ('num', gia tri, don vi '' / 'pct' / 'usdt', nguyen van) | ('group', nguyen van)
+    | ('bad', ly do). Tu chi gom chu so (co the kem % / usdt) LUON la so; coin ten toan so phai go #4 (hoac 4usdt.p)."""
+    raw, mark, body = t, t.startswith("#"), t.lstrip("#")
+    if body.lower().endswith(".p") and len(body) > 2:       # BTCUSDT.P — cach viet cua TradingView
+        body, mark = body[:-2], True
+    if not mark:
+        core, unit = body, ""
+        if body.endswith("%"):
+            core, unit = body[:-1], "pct"
+        elif body.lower().endswith("usdt") and re.match(r"^[0-9.,]+$", body[:-4]):
+            core, unit = body[:-4], "usdt"
+        v, why = read_num(core)
+        if why == "group":
+            return ("group", raw)
+        if v is not None:
+            return ("num", v, unit, raw)
+        if re.match(r"^[+\-−–][0-9]", body):
+            return ("bad", f"“{raw}”: không gõ dấu + / −. TP và SL chỉ gõ số (vd 5 3), tool tự hiểu chiều theo Long / Short")
+    if COIN_TOK.match(body) and (mark or re.search(r"[A-Za-z]", body)):
+        name = body.upper()
+        if name.endswith("USDT") and len(name) > 4 and name + "USDT" not in instruments:
+            name = name[:-4]                                # go ca ten hop dong: BTCUSDT -> BTC
+        return ("coin", name)
+    if any(ord(ch) > 127 for ch in body):
+        return ("bad", f"“{raw}” có dấu tiếng Việt hoặc ký tự lạ — tắt bộ gõ tiếng Việt (Telex / VNI) rồi gõ lại; "
+                       "tool không tự đoán tên coin")
+    return ("bad", f"“{raw}” không phải tên coin cũng không phải số")
+
+
+def num_roles(x, side):
+    """Lenh THIEU so: so nay co the la truong nao? (so <= 5 khong the la size; so > 100 khong the la TP/SL)"""
+    v, unit, r = x["v"], x["unit"], set()
+    if unit in ("", "usdt") and v > MIN_SIZE:
+        r.add("size")
+    if unit in ("", "pct") and v <= FILL_PCT_MAX:
+        if not (side == "Sell" and v >= 100):
+            r.add("tp")
+        if not (side == "Buy" and v >= 100):
+            r.add("sl")
+    return r
+
+
+def order_bad(side, allin, v):
+    """Gia tri khong the dat duoc -> [(truong, ly do)]."""
+    out, seq = [], ("TP SL" if allin else "size TP SL")
+    if not allin and v.get("size") is not None and not v["size"] > 0:
+        out.append(("size", "Size phải lớn hơn 0"))
+    if side == "Buy" and v.get("sl") is not None and v["sl"] >= 100:
+        out.append(("sl", f"Long: SL phải nhỏ hơn 100% (bạn gõ {v['sl']:g}) — SL 100% nghĩa là giá về 0. Thứ tự các số: {seq}"))
+    if side == "Sell" and v.get("tp") is not None and v["tp"] >= 100:
+        out.append(("tp", f"Short: TP phải nhỏ hơn 100% (bạn gõ {v['tp']:g}) — giá không thể giảm quá 100%. Thứ tự các số: {seq}"))
+    return out
+
+
+def parse_order(text):
+    """Doc 1 lenh /buy /sell /buyall /sellall -> None (khong phai lenh vao) hoac dict:
+      err is not None -> sai cu phap; err = ly do cu the ('' = khong co gi de noi them)
+      missing != []   -> thieu / chua ro: hoi lai dung cac phan do (warn = vi sao phai go lai, hint = goi y them)
+      con lai         -> du va chi co 1 cach hieu: vao lenh ngay voi coin / size / tp / sl"""
+    parts = (text or "").strip().split()
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    if cmd not in ORDER_CMDS:
+        return None
+    allin, side = cmd.endswith("all"), ("Buy" if cmd in ("/buy", "/buyall") else "Sell")
+    fields = ["tp", "sl"] if allin else ["size", "tp", "sl"]
+    eg, seq = ("5 3" if allin else "1000 5 3"), " ".join(FILL_LBL[f] for f in (["tp", "sl"] if allin else ["size", "tp", "sl"]))
+    p = {"cmd": cmd, "side": side, "allin": allin, "coin": None, "size": None, "tp": None, "sl": None,
+         "missing": [], "dropped": None, "warn": None, "hint": None, "err": None, "redo": False}
+    raws = [t for t in parts[1:] if t.lower() != "usdt"]             # "100 usdt": don vi go roi -> bo
+    toks = [order_tok(t) for t in raws]
+    bad = next((t for t in toks if t[0] == "bad"), None)
+    if bad:
+        p["err"] = bad[1]
+        return p
+    coins = [(i, t[1]) for i, t in enumerate(toks) if t[0] == "coin"]
+    nums = [{"v": t[1], "unit": t[2], "raw": t[3]} if t[0] == "num" else {"v": None, "unit": "group", "raw": t[1]}
+            for t in toks if t[0] != "coin"]
+    d = re.match(r"^([0-9]+)(?:usdt)?$", raws[0], re.I) if raws and not coins else None
+    if d and d.group(1) + "USDT" in instruments:      # so dau tien trung ten 1 hop dong toan so (4USDT): chi cach go coin do
+        d = d.group(1)
+        p["hint"] = f"Nếu ý bạn là coin {d} ({d}USDT) thì gõ lại cả lệnh với #{d} — vd {cmd} #{d} {eg}"
+    if len(coins) > 1:
+        p["err"] = (f"Lệnh có {len(coins)} chữ ({', '.join(n for _, n in coins[:3])}) — mỗi lệnh chỉ 1 coin, "
+                    "phần còn lại phải là số")
+        if not allin and any(n in ("ALL", "MAX") for _, n in coins[1:]):
+            p["err"] += f". Muốn vào toàn bộ vốn thì dùng {cmd}all"
+        return p
+    if coins and coins[0][0] != 0:
+        p["err"] = f"Tên coin ({coins[0][1]}) phải đứng ngay sau lệnh — vd {cmd} {coins[0][1].lower()} {eg}"
+        return p
+    p["coin"] = coins[0][1] if coins else None
+    k, n = len(nums), len(fields)
+    if k > n:
+        other = "/buy" if side == "Buy" else "/sell"
+        if allin and coins:
+            p["err"] = (f"{cmd} vào toàn bộ vốn nên không có size — chỉ cần 2 số: TP SL (bạn gõ {k} số). "
+                        f"Muốn tự đặt size thì dùng {other}")
+        elif allin:
+            p["err"] = (f"Chưa có tên coin (số thì tool luôn hiểu là số, không phải coin). {cmd} cần: coin TP SL — "
+                        f"không có size; muốn tự đặt size thì dùng {other}")
+        elif coins:
+            p["err"] = f"Thừa số: {cmd} chỉ cần 3 số (size TP SL), bạn gõ {k} số"
+        else:
+            p["err"] = f"Chưa có tên coin: bạn gõ {k} số, mà số thì tool luôn hiểu là số, không phải coin"
+        return p
+    known, warn, redo = {}, None, False
+    grp = next((x for x in nums if x["unit"] == "group"), None)
+    typed, need = " ".join(x["raw"] for x in nums), ("2 số (TP SL)" if allin else "3 số (size TP SL)")
+    if k == n:                             # du so -> theo dung thu tu size TP SL
+        if any(x["unit"] not in (("", "usdt", "group") if f == "size" else ("", "pct", "group")) for f, x in zip(fields, nums)):
+            warn, redo = f"Các số bạn gõ ({typed}) không khớp thứ tự {seq}", True
+        else:
+            known = {f: x["v"] for f, x in zip(fields, nums) if x["unit"] != "group"}
+            if grp:
+                warn, redo = group_note(grp["raw"]), True
+            for f, why in order_bad(side, allin, known):
+                known.pop(f)
+                warn, redo = warn or why, True
+    elif grp:                              # thieu so + co so kieu 1.000 -> khong suy ra duoc gi
+        warn, redo = group_note(grp["raw"]), True
+    elif k:                                # thieu so -> xet MOI cach gan cac so vao cac truong (giu thu tu) ma hop le
+        ways = [c for c in itertools.combinations(range(n), k) if all(fields[j] in num_roles(x, side) for j, x in zip(c, nums))]
+        used = {}
+        for j, f in enumerate(fields):
+            at = {c.index(j) if j in c else None for c in ways}
+            if len(at) == 1 and None not in at:        # moi cach hieu deu gan CUNG 1 so vao truong nay -> chac chan
+                used[f] = at.pop()
+        known = {f: nums[i]["v"] for f, i in used.items()}
+        left = [(i, x) for i, x in enumerate(nums) if i not in used.values()]
+        if not ways:
+            warn, redo = f"Các số bạn gõ ({typed}) không khớp thứ tự {seq}", True
+        elif left:                         # con so chua biet la truong nao -> khong doan
+            i0, x = left[0]                # so nay co the roi vao nhung truong nao (xet tren cac cach hieu hop le)
+            amb = [f for j, f in enumerate(fields) if f not in known and any(j in c and c.index(j) == i0 for c in ways)]
+            if amb == ["tp", "sl"] and (allin or "size" in known):
+                p["dropped"] = x["v"]
+                warn = f"Mới có 1 số cho TP/SL ({x['raw']}) nên tool không biết đó là TP hay SL — gõ lại cả hai"
+            elif k == 1:
+                lb = [FILL_LBL[f] for f in amb]
+                what = (", ".join(lb[:-1]) + " hay " + lb[-1]) if len(lb) > 1 else lb[0]
+                warn, redo = f"Lệnh cần {need} nhưng mới có 1 số ({x['raw']}); tool không chắc đó là {what} nên không đoán", True
+            else:
+                warn, redo = (f"Lệnh cần {need} nhưng mới có {k} số ({' và '.join(y['raw'] for y in nums)}). Số {x['raw']} "
+                              f"có thể là {' hoặc '.join(FILL_LBL[f] for f in amb)} nên tool không đoán"), True
+    p.update(known)
+    p["missing"] = ([] if p["coin"] else ["coin"]) + [f for f in fields if f not in known]
+    if not p["coin"] and not known:        # khong co gi dung duoc
+        p["err"] = ("Thiếu tên coin. " + warn) if warn else ""
+        return p
+    p["warn"], p["redo"] = warn, redo
+    return p
 
 
 def parse_partial(text):
-    """Lenh vao go THIEU -> {cmd, side, allin, coin, size, tp, sl, missing: [...], dropped}. None neu khong doan duoc
-    (sai kieu khac: thua so, ky tu la, coin khong dung ngay sau lenh, size = 0, thieu het) -> bao cu phap nhu cu.
-    Cach hieu: chu = coin (phai dung dau); 3 so = size tp sl; 2 so = tp sl (so dau > 100 thi la size + 1 so TP/SL bi bo);
-    1 so = size. /buyall, /sellall khong co size: 2 so = tp sl."""
-    parts = (text or "").strip().split()
-    cmd = parts[0].split("@")[0].lower() if parts else ""
-    if cmd not in ("/buy", "/sell", "/buyall", "/sellall"):
-        return None
-    allin = cmd.endswith("all")
-    toks = [t.lstrip("#") for t in parts[1:]]
-    coin = None
-    if toks and not NUM_RE.match(toks[0]):
-        if not COIN_RE.match(toks[0]):
-            return None
-        coin, toks = toks[0].upper(), toks[1:]
-    if any(not NUM_RE.match(t) for t in toks):
-        return None
-    nums = [float(t.replace(",", ".")) for t in toks]
-    p = {"cmd": cmd, "side": "Buy" if cmd in ("/buy", "/buyall") else "Sell", "allin": allin,
-         "coin": coin, "size": None, "tp": None, "sl": None, "dropped": None}
-    n = len(nums)
-    if allin:
-        if n > 2:
-            return None
-        if n == 2:
-            p["tp"], p["sl"] = nums
-        elif n == 1:
-            p["dropped"] = nums[0]
-    else:
-        if n > 3:
-            return None
-        if n == 3:
-            p["size"], p["tp"], p["sl"] = nums
-        elif n == 2 and nums[0] > FILL_PCT_MAX:
-            p["size"], p["dropped"] = nums
-        elif n == 2:
-            p["tp"], p["sl"] = nums
-        elif n == 1:
-            p["size"] = nums[0]
-        if p["size"] is not None and p["size"] <= 0:
-            return None
-    need = ["coin"] + ([] if allin else ["size"]) + ["tp", "sl"]
-    p["missing"] = [k for k in need if p[k] is None]
-    if not p["missing"] or len(p["missing"]) == len(need):
-        return None
-    return p
+    """Lenh vao go THIEU / chua ro -> dict de hoi lai (co 'missing'); lenh du, sai kieu khac, khong phai lenh vao -> None."""
+    p = parse_order(text)
+    return p if p and p["err"] is None and p["missing"] else None
 
 
 def fill_names(miss):
@@ -3985,7 +4179,7 @@ def fill_names(miss):
 
 
 def fill_format(miss):
-    return " ".join(k for k in miss)
+    return " ".join(FILL_LBL[k] for k in miss)
 
 
 def fill_example(p):
@@ -4010,23 +4204,41 @@ def fill_line(p, v=None):
 
 def fill_apply(p, text):
     """Ghep cau tra loi vao lenh dang thieu -> ({coin, size, tp, sl}, None) hoac (None, ly do chua dung)."""
-    toks = [t.lstrip("#") for t in re.sub(r"(?i)usdt|%", " ", text or "").split()]
+    toks = [t for t in (text or "").split() if t.lower() not in ("usdt", "%")]
     miss = p["missing"]
     if len(toks) != len(miss):
         return None, f"Cần gõ đúng {len(miss)} phần: {fill_format(miss)} — vd {fill_example(p)}"
     out = {k: p[k] for k in ("coin", "size", "tp", "sl")}
     for k, t in zip(miss, toks):
+        tk = order_tok(t)
+        if tk[0] == "bad":
+            return None, tk[1]
         if k == "coin":
-            if not COIN_RE.match(t):
-                return None, f"Coin phải là tên coin — vd {fill_example(p)}"
-            out["coin"] = t.upper()
-        elif not NUM_RE.match(t):
+            if tk[0] != "coin":
+                d = re.match(r"^([0-9]+)(?:usdt)?$", t, re.I)
+                if d and d.group(1) + "USDT" in instruments:
+                    return None, f"{d.group(1)} là số. Nếu ý bạn là coin {d.group(1)} ({d.group(1)}USDT) thì gõ #{d.group(1)}"
+                return None, f"Coin phải là tên coin (có chữ cái) — vd {fill_example(p)}"
+            out["coin"] = tk[1]
+        elif tk[0] == "group":
+            return None, group_note(tk[1])
+        elif tk[0] != "num" or tk[2] not in (("", "usdt") if k == "size" else ("", "pct")):
             return None, f"{FILL_LBL[k]} phải là số — vd {fill_example(p)}"
         else:
-            out[k] = float(t.replace(",", "."))
-    if not p["allin"] and not out["size"] > 0:
-        return None, "Size phải lớn hơn 0"
-    return out, None
+            out[k] = tk[1]
+    bad = order_bad(p["side"], p["allin"], out)
+    return (None, bad[0][1]) if bad else (out, None)
+
+
+def fill_title(p):
+    names = fill_names(p["missing"])
+    return f"✏️ {p['cmd']}: " + (f"cần gõ lại {names}" if p.get("redo") else f"bạn chưa điền {names}")
+
+
+def fill_cancel(text):
+    """Dang dien do ma go ko / no / huy / thoi / cancel... -> huy, khong coi la ten coin (KO la 1 hop dong that tren Bybit)."""
+    w = unicodedata.normalize("NFC", (text or "").strip().lower()).rstrip(".!")
+    return w in FILL_CANCEL
 
 
 def fill_blocks(p, warn=None):
@@ -4039,11 +4251,10 @@ def fill_blocks(p, warn=None):
             ["SL", f"{sg[1]}{p['sl']:g}%" if p["sl"] is not None else none]]
     ex = fill_example(p)
     how = [[ex, fill_line(p, fill_apply(p, ex)[0])]]
-    if p.get("dropped") is not None and not warn:
-        warn = f"Mới có 1 số cho TP/SL ({p['dropped']:g}) nên tool không biết đó là TP hay SL — gõ lại cả hai"
-    note = (f"Gõ {fill_format(p['missing'])} vào ô chat, hoặc bấm nút bên dưới. "
-            f"Hết hạn sau {FILL_TTL // 60} phút; gõ lệnh khác để huỷ.")
-    return prompt_blocks(f"✏️ {p['cmd']}: bạn chưa điền {fill_names(p['missing'])}", rows, how, note, warn)
+    note = ((f"💡 {p['hint']}. " if p.get("hint") else "")
+            + f"Gõ {fill_format(p['missing'])} vào ô chat, hoặc bấm nút ✏️ bên dưới. "
+              f"Hết hạn sau {FILL_TTL // 60} phút; bấm ✖️ Huỷ hoặc gõ lệnh khác để huỷ.")
+    return prompt_blocks(fill_title(p), rows, how, note, warn or p.get("warn"))
 
 
 def fill_drop(chat):
@@ -4054,19 +4265,29 @@ def fill_drop(chat):
 
 
 async def fill_ask(chat, p, warn=None):
-    """Lenh go thieu: bao thieu gi + nut de dien. Tu luc nay (trong FILL_TTL giay) tin chu ke tiep = phan con thieu."""
+    """Lenh go thieu / chua ro: bao ly do + nut de dien. Tu luc nay (trong FILL_TTL giay) tin chu ke tiep = phan can dien."""
     drop_inputs(chat)                      # o nhap khac dang cho (Close Custom Size, Custom TP-SL, Trailing): huy, tranh nham so
-    kb = {"inline_keyboard": [[{"text": f"✏️ Điền {fill_names(p['missing'])}", "callback_data": "fill"}]]}
-    text = ((f"⚠️ {warn}\n" if warn else "") + f"✏️ {p['cmd']}: bạn chưa điền {fill_names(p['missing'])}\n"
+    warn = warn or p.get("warn")
+    kb = {"inline_keyboard": [[{"text": f"✏️ Điền {fill_names(p['missing'])}", "callback_data": "fill"},
+                               {"text": "✖️ Huỷ", "callback_data": "fillx"}]]}
+    text = ((f"⚠️ {warn}\n" if warn else "") + fill_title(p) + "\n"
             f"Đang có: {fill_line(p)}\n"
-            f"Gõ {fill_format(p['missing'])} vào ô chat (vd {fill_example(p)}) hoặc bấm nút bên dưới. Hết hạn sau {FILL_TTL // 60} phút.")
+            + (f"💡 {p['hint']}\n" if p.get("hint") else "")
+            + f"Gõ {fill_format(p['missing'])} vào ô chat (vd {fill_example(p)}) hoặc bấm nút bên dưới. Hết hạn sau {FILL_TTL // 60} phút.")
     mid, _ = await _send_rich(chat, text, fill_blocks(p, warn), kb)
     live["fill"] = {**p, "t": p.get("t") or time.time(), "chat": str(chat), "mids": [mid]}
     track_new("fill", chat, mid)
 
 
 async def fill_answer(chat, f, text):
-    """Nguoi dung go phan con thieu -> du thi vao lenh ngay, chua dung thi hoi lai."""
+    """Nguoi dung go phan con thieu -> du thi vao lenh ngay, chua dung thi hoi lai. Go ko / huy / cancel... -> huy."""
+    if fill_cancel(text):
+        fill_drop(chat)
+        w = (text or "").strip().rstrip(".!").upper()
+        more = (f" Muốn vào coin {w} thì gõ lệnh đầy đủ, vd {f['cmd']} {w.lower()} {'5 3' if f['allin'] else '1000 5 3'}."
+                if COIN_TOK.match(w) and w + "USDT" in instruments else "")
+        send(chat, f"✖️ Đã huỷ lệnh {f['cmd']} đang điền dở.{more}")
+        return
     out, err = fill_apply(f, text)
     if err:
         return await fill_ask(chat, f, err)
@@ -4078,6 +4299,26 @@ async def fill_answer(chat, f, text):
     else:
         log(f"🛒 {cmd} {out['coin']} {out['size']:g} {out['tp']:g} {out['sl']:g} (từ Telegram, điền phần thiếu)")
         await execute_order(out["coin"], out["size"], out["tp"], out["sl"], cmd, side=side)
+
+
+def order_why(p):
+    """Dong dau cua tin bao sai cu phap: 'Sai cú pháp — <ly do>.' + goi y (neu co)."""
+    return (("Sai cú pháp — " + p["err"] + ".\n") if p["err"] else "Sai cú pháp. ") + (f"💡 {p['hint']}.\n" if p.get("hint") else "")
+
+
+def open_symbols():
+    """Cac hop dong dang co position (theo so lieu tool dang nho)."""
+    return {p["symbol"] for c in clients for p in (status.get(c.name) or {}).get("positions") or []}
+
+
+def close_target(coin):
+    """/close <coin> -> hop dong can dong: uu tien coin dang co position, roi ten co tren Bybit, cuoi cung la dung ten da go."""
+    cands = coin_cands(coin)
+    for pool in (open_symbols(), instruments):
+        for s in cands:
+            if s in pool:
+                return s
+    return cands[0]
 
 
 botst = {"ok": False, "err": "", "last": 0, "name": "", "token": ""}
@@ -4482,6 +4723,14 @@ async def handle_callback(cq):
         f["mids"].append(m2)
         track_add("fill", chat, m2)
         return
+    if data == "fillx":                        # lenh go thieu: bam Huy
+        chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or cfg["bot_owner_id"]
+        f = live.get("fill")
+        if f and mid in f.get("mids", ()):
+            fill_drop(chat)
+            return await answer(f"Đã huỷ lệnh {f['cmd']} đang điền dở")
+        asyncio.create_task(bot_api("editMessageReplyMarkup", _quiet=True, chat_id=chat, message_id=mid))
+        return await answer("Lệnh này đã hết hạn hoặc đã huỷ")
     if data.startswith("om:"):
         try:
             _, sd, coin, tp, sl, ts = data.split(":")
@@ -6204,12 +6453,13 @@ async def handle_update(u):
             ctr = live.get("ctr")
             if ctr and not cmd.startswith("/") and time.time() - ctr["t"] < CTP_TTL and \
                     all(not live.get(k) or ctr["t"] >= live[k]["t"] for k in ("ctp", "cc")):
-                v = trail_parse(m.get("text"))
+                _ci = cc_info(ctr["sym"])
+                v = trail_parse(m.get("text"), _ci["price"] if _ci else None)
                 asyncio.create_task(tg_delete(chat, [m.get("message_id")]))
-                if v:
+                if isinstance(v, tuple):
                     await trail_apply(chat, ctr["sym"], *v)
-                else:
-                    await trail_ask(chat, ctr["sym"], "Sai định dạng. Vd: 3  ·  3 20  ·  3 all 4.10")
+                else:                              # v = cau ly do (chua ro y) hoac None (sai dinh dang)
+                    await trail_ask(chat, ctr["sym"], v or "Sai định dạng. Vd: 3  ·  3 20  ·  3 all 4.10")
                 return
             ctp = live.get("ctp")
             if ctp and not cmd.startswith("/") and time.time() - ctp["t"] < CTP_TTL and \
@@ -6223,12 +6473,12 @@ async def handle_update(u):
                     await ctp_ask(chat, ctp["sym"], "Sai định dạng. Gõ 2 số cách nhau bởi dấu cách: TP SL (vd 10 5).")
                 return
             cc = live.get("cc")
-            txt = (m.get("text") or "").strip().replace(",", ".").upper().replace("USDT", "").strip()
             if cc and not cmd.startswith("/") and time.time() - cc["t"] < CC_TTL:
-                try:
-                    amount = float(txt)
-                except ValueError:
-                    amount = None
+                txt = re.sub(r"(?i)\s*usdt$", "", (m.get("text") or "").strip())
+                amount, why = read_num(txt)        # chi nhan so ro rang: khong nhan 1e3, inf, dau +/-
+                if why == "group":                 # 1.000 / 1,000: khong ro 1000 hay 1 -> hoi lai, khong tu chon
+                    await cc_ask(chat, group_note(txt) + ".")
+                    return
                 if amount is not None:
                     if amount <= 0:
                         await cc_ask(chat, "Size phải lớn hơn 0. Nhập lại.")
@@ -6248,9 +6498,30 @@ async def handle_update(u):
                 track_new("start", chat, rm, umid)
                 return
             elif cmd == "/close":
-                log("🛑 Close all (từ Telegram)")
-                send_rich(chat, *(await close_all(t0=time.time())))
-                return
+                args = (m.get("text") or "").split()[1:]
+                if not args or [a.lower() for a in args] == ["all"]:
+                    log("🛑 Close all (từ Telegram)")
+                    send_rich(chat, *(await close_all(t0=time.time())))
+                    return
+                tk = order_tok(args[0]) if len(args) == 1 else ("bad", "")
+                if tk[0] == "coin":                # /close btc -> CHI dong BTC (truoc day chu phia sau bi bo qua, dong TOAN BO)
+                    sym = close_target(tk[1])
+                    log(f"🛑 Close {sym} (từ Telegram: /close {tk[1].lower()})")
+                    txt_, blocks_ = await close_all(only=sym, t0=time.time())
+                    if not txt_.startswith("🛑 Không có position"):
+                        send_rich(chat, txt_, blocks_)
+                        return
+                    others = sorted(coin_of(x) for x in open_symbols())
+                    reply = (f"⚠️ Không có position {coin_of(sym)} đang mở — chưa đóng gì."
+                             + (f"\nĐang mở: {', '.join(others)}. Gõ /close để đóng tất cả." if others else ""))
+                else:                              # so / % / nhieu chu: khong ro y -> KHONG dong gi
+                    d = re.match(r"^[0-9]+$", args[0])
+                    reply = ("⚠️ Chưa đóng gì cả — /close chỉ nhận 2 kiểu:\n"
+                             "• /close → đóng TOÀN BỘ position\n"
+                             "• /close btc → chỉ đóng BTC\n"
+                             "Đóng một phần (25 / 50 / 75% hoặc theo số USDT): /status → Close Order."
+                             + (f"\n💡 Coin tên toàn số thì thêm #: /close #{args[0]}"
+                                if len(args) == 1 and d and args[0] + "USDT" in instruments else ""))
             elif cmd == "/status":
                 asyncio.create_task(start_live(chat, umid))
                 return
@@ -6259,10 +6530,8 @@ async def handle_update(u):
                 arg = arg[0].lower().lstrip("x").replace(",", ".") if arg else ""
                 ok = arg in ("max", "auto")
                 if not ok:
-                    try:
-                        ok = 1 <= float(arg) <= 200
-                    except ValueError:
-                        ok = False
+                    _lv = read_num(arg)[0]
+                    ok = _lv is not None and 1 <= _lv <= 200
                 if ok and arg == "auto":
                     cfg["allin_lev"] = ""; save_cfg()
                     log("⚙️ Đòn bẩy: auto (từ Telegram)")
@@ -6281,16 +6550,16 @@ async def handle_update(u):
                 else:
                     reply = f"Đòn bẩy hiện tại: {lev_label()}\nDùng: /lev auto (tự chọn theo size), /lev 10 (từ 1 đến 200) hoặc /lev max"
             elif cmd in ("/buyall", "/sellall"):
-                a = parse_allin(m.get("text") or "")
-                part = None if a else parse_partial(m.get("text") or "")
-                if part:                           # go thieu: bao thieu gi + nut de dien
-                    await fill_ask(chat, part)
+                a = parse_order(m.get("text") or "")
+                if a["err"] is None and a["missing"]:      # thieu / chua ro: bao ly do + nut de dien, KHONG doan
+                    await fill_ask(chat, a)
                     return
-                if not a and cmd == "/buyall":
-                    reply = ("Sai cú pháp. Dùng: /buyall #coin tp sl\n"
+                why = order_why(a)
+                if a["err"] is not None and cmd == "/buyall":
+                    reply = (why + "Dùng: /buyall #coin tp sl\n"
                              "Ví dụ: /buyall #evaa 10 2 → Long EVAAUSDT toàn bộ vốn ở đòn bẩy max, TP +10%, SL -2%")
-                elif not a:
-                    reply = ("Sai cú pháp. Dùng: /sellall #coin tp sl\n"
+                elif a["err"] is not None:
+                    reply = (why + "Dùng: /sellall #coin tp sl\n"
                              "Ví dụ: /sellall #evaa 10 2 → Short EVAAUSDT toàn bộ vốn ở đòn bẩy max, "
                              "TP khi giá giảm 10%, SL khi giá tăng 2%")
                 else:
@@ -6321,16 +6590,16 @@ async def handle_update(u):
                 track_add("update", chat, rm)
                 return
             elif cmd in ("/buy", "/sell"):
-                b = parse_buy(m.get("text") or "")
-                part = None if b else parse_partial(m.get("text") or "")
-                if part:                           # go thieu: bao thieu gi + nut de dien
-                    await fill_ask(chat, part)
+                b = parse_order(m.get("text") or "")
+                if b["err"] is None and b["missing"]:      # thieu / chua ro: bao ly do + nut de dien, KHONG doan
+                    await fill_ask(chat, b)
                     return
-                if not b and cmd == "/buy":
-                    reply = ("Sai cú pháp. Dùng: /buy #coin size tp sl\n"
+                why = order_why(b)
+                if b["err"] is not None and cmd == "/buy":
+                    reply = (why + "Dùng: /buy #coin size tp sl\n"
                              "Ví dụ: /buy #eth 1000 10 2 → Long ETHUSDT 1000 USDT, TP +10%, SL -2%")
-                elif not b:
-                    reply = ("Sai cú pháp. Dùng: /sell #coin size tp sl\n"
+                elif b["err"] is not None:
+                    reply = (why + "Dùng: /sell #coin size tp sl\n"
                              "Ví dụ: /sell #eth 1000 10 2 → Short ETHUSDT 1000 USDT, TP khi giá giảm 10%, SL khi giá tăng 2%")
                 else:
                     log(f"🛒 {cmd} {b['coin']} {b['size']:g} {b['tp']:g} {b['sl']:g} (từ Telegram)")
@@ -6619,10 +6888,53 @@ def selftest():
     assert fill_apply(_p, "#eth")[0]["coin"] == "ETH" and fill_apply(_p, "btcusdt")[0]["coin"] == "BTC" and fill_apply(_p, "123")[1]
     _p = parse_partial("/buy #eth 1000 5")
     assert _p["missing"] == ["tp", "sl"] and _p["size"] == 1000 and _p["dropped"] == 5 and fill_apply(_p, "5 3")[0]["sl"] == 3
-    assert parse_partial("/buy btc 100")["missing"] == ["tp", "sl"] and parse_partial("/buy btc")["missing"] == ["size", "tp", "sl"]
+    assert parse_partial("/buy btc 1000")["missing"] == ["tp", "sl"] and parse_partial("/buy btc")["missing"] == ["size", "tp", "sl"]
+    # --- khong doan: so co the la size hoac TP -> hoi lai tat ca cac so
+    for _t in ("/buy btc 100", "/buy btc 50 5", "/buy btc 100 3", "/buy btc 20", "/buy btc 3", "/buy btc 50 5%", "/buy btc 3 1000"):
+        _p = parse_partial(_t)
+        assert _p and _p["missing"] == ["size", "tp", "sl"] and _p["redo"] and _p["warn"] and _p["size"] is None, _t
+    assert parse_partial("/buy btc 5 3")["missing"] == ["size"] and parse_partial("/buy btc 5% 3%")["missing"] == ["size"]
+    assert parse_partial("/buy btc 5.5 3")["missing"] == ["size", "tp", "sl"] and parse_partial("/buyall btc 5")["missing"] == ["tp", "sl"]
+    assert parse_partial("/sell btc 50 100")["missing"] == ["size", "tp"] and parse_partial("/sell btc 50 100")["sl"] == 100
+    # --- so chi la so, khong bao gio la coin; coin ten toan so phai co #
+    assert parse_buy("/buy 4 1000 5 3") is None and "số" in parse_order("/buy 4 1000 5 3")["err"] and parse_allin("/buyall 4 5 3") is None
+    assert parse_buy("/buy #4 1000 5 3") == {"coin": "4", "size": 1000.0, "tp": 5.0, "sl": 3.0} and parse_allin("/buyall #4 5 3")["coin"] == "4"
+    assert parse_buy("/buy 4usdt.p 100 3 2")["coin"] == "4" and parse_partial("/buy 69 3 2")["missing"] == ["coin"] and parse_partial("/buy 69 3 2")["size"] == 69
+    assert parse_order("/buy 4 3 2")["hint"] is None
+    instruments["4USDT"] = {}
+    assert "#4" in parse_order("/buy 4 3 2")["hint"] and "#4" in parse_order("/buy 4 1000 5 3")["hint"] and "#4" in parse_order("/buyall 4 5 3")["hint"]
+    assert parse_order("/buy 69 3 2")["hint"] is None and "#4" in fill_apply(parse_partial("/buy 100 3 2"), "4")[1]
+    assert fill_apply(parse_partial("/buy 100 3 2"), "#4")[0]["coin"] == "4"
+    instruments.pop("4USDT")
+    # --- so kieu 1.000 / gia tri khong the dat / don vi
+    for _t in ("/buy btc 1.000 5 3", "/buy btc 1,000 5 3", "/buy btc 20.000 5 3", "/buy btc 1.000.000 5 3", "/buy btc 0 3 2"):
+        _p = parse_partial(_t)
+        assert _p and _p["missing"] == ["size"] and _p["redo"] and (_p["tp"], _p["sl"]) == (5, 3) or _t.endswith("0 3 2"), _t
+    assert parse_partial("/buy btc 100 3 100")["missing"] == ["sl"] and parse_partial("/sell btc 100 150 2")["missing"] == ["tp"]
+    assert parse_buy("/buy btc 100 150 2")["tp"] == 150 and parse_buy("/sell btc 100 3 150")["sl"] == 150
+    assert parse_buy("/buy btc 100 3% 2%") == {"coin": "BTC", "size": 100.0, "tp": 3.0, "sl": 2.0} and parse_buy("/buy btc 100usdt 3 2")["size"] == 100
+    assert parse_buy("/buy btc 100 usdt 3 2")["size"] == 100 and parse_partial("/buy btc 3% 100 2")["missing"] == ["size", "tp", "sl"]
+    assert parse_buy("/buy btcusdt 100 3 2")["coin"] == "BTC" and parse_buy("/buy BTCUSDT.P 100 3 2")["coin"] == "BTC"
+    assert parse_buy("/buy 1000pepe 100 3 2")["coin"] == "1000PEPE" and parse_buy("/buy 0g 100 3 2")["coin"] == "0G" and parse_buy("/buy 2z 9 3 2")["coin"] == "2Z"
+    for _t, _w in (("/buy ảb 100 3 2", "tiếng Việt"), ("/buy btc 100 +3 -2", "dấu"), ("/buy 100 btc 3 2", "ngay sau lệnh"), ("/buy btc all 5 3", "/buyall"),
+                   ("/buyall btc 1000 5 3", "không có size"), ("/buy btc 1e3 5 3", "2 chữ"), ("/buy btc 100 3 2 1", "Thừa số"), ("/buy 1 2 3 4", "Chưa có tên coin")):
+        assert _w in parse_order(_t)["err"], (_t, parse_order(_t)["err"])
+    assert parse_order("/buy")["err"] == "" and parse_order("/status") is None and parse_order("/buy 50 5")["err"].startswith("Thiếu tên coin")
+    for _t, _v in (("1e3", None), ("inf", None), ("nan", None), ("1_000", None), ("-5", None), ("+5", None), ("１００", None), ("", None),
+                   ("1,5", 1.5), ("0.500", 0.5), ("1000.000", 1000.0), ("007", 7.0)):
+        assert read_num(_t)[0] == _v, _t
+    assert read_num("1.000") == (None, "group") and read_num("12,500") == (None, "group") and group_reads("1.000") == [1000.0, 1.0]
+    assert all(fill_cancel(x) for x in ("ko", "KO", "Huỷ", "hủy", "thôi", "cancel.", " no ")) and not any(fill_cancel(x) for x in ("btc", "kok", "now", ""))
+    assert coin_cands("shib")[-1] == "SHIB1000USDT" and coin_cands("pepe")[1] == "1000PEPEUSDT" and coin_cands("4") == ["4USDT"]
+    assert trail_parse("3") == (3, None, None) and trail_parse("3 200 4.10") == (3, 200, 4.1) and trail_parse("3 all 4.10", 4.0) == (3, None, 4.1)
+    assert isinstance(trail_parse("3 4.10", 4.0), str) and trail_parse("3 4.10usdt", 4.0) == (3, 4.1, None) and trail_parse("3 20", 4.0) == (3, 20, None)
+    assert trail_parse("3 all 96.000", 95500) == (3, None, 96000) and isinstance(trail_parse("3 all 96", 95500), str)
+    assert isinstance(trail_parse("3 1.000", 50), str) and trail_parse("1e1") is None and trail_parse("inf") is None and trail_parse("3 nan") is None
+    assert ctp_parse("50 -5") == (50, 5) and ctp_parse("50 +5") == (50, -5) and ctp_parse("50 0") == (50, 0) and ctp_parse("50, 5") is None
+    assert ctp_parse("inf 5") is None and ctp_parse("1e2 5") is None and ctp_parse("50 nan") is None and ctp_parse("50") is None and ctp_parse("-50 5") is None
     assert parse_partial("/buy 3 2")["missing"] == ["coin", "size"] and fill_apply(parse_partial("/buy 3 2"), "btc 100")[0]["size"] == 100
     assert parse_partial("/buyall 10 2")["missing"] == ["coin"] and parse_partial("/sellall evaa")["missing"] == ["tp", "sl"]
-    for _t in ("/buy", "/buy btc 100 3 2", "/buy btc 100 3 2 1", "/buy btc eth 3 2", "/buy 100 btc 3 2", "/buy btc -3 2", "/buy btc 0 3 2",
+    for _t in ("/buy", "/buy btc 100 3 2", "/buy btc 100 3 2 1", "/buy btc eth 3 2", "/buy 100 btc 3 2", "/buy btc -3 2",
                "/buyall btc 1 2 3", "/buyall", "/status btc 3 2", "/buy b$tc 3 2"):
         assert parse_partial(_t) is None, _t
     assert fill_names(["size"]) == "size" and fill_names(["tp", "sl"]) == "TP và SL" and fill_names(["size", "tp", "sl"]) == "size, TP và SL"

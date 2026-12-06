@@ -44,9 +44,10 @@ def texts(n):
 
 
 def keyboard():
+    """Nut cua tin /rename gan nhat (tin /status tu cap nhat cung co nut nen phai loc)"""
     for m, p in reversed(calls):
         kb = (p.get("reply_markup") or {}).get("inline_keyboard")
-        if kb:
+        if kb and any(str(x.get("callback_data", "")).startswith("rn:") for row in kb for x in row):
             return [x for row in kb for x in row]
     return []
 

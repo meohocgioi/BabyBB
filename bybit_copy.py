@@ -4,10 +4,12 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.44.1"
+VERSION = "1.45.0"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.45.0", ["Lệnh mới /rename tên-cũ tên-mới (vd /rename Acc1 sub1): đổi tên 1 acc ở mọi nơi trong bot — /keys, /status, /per (cả số liệu và Position History đã có), Order Template / Trailing đang chạy, TP/SL đã ghi cho Position History, Realized, báo cáo đóng lệnh. Bot hỏi xác nhận bằng nút (hết hạn sau 10 phút). API key, position và lệnh trên sàn giữ nguyên",
+                "Đổi tên acc trên giao diện web (cùng API key) cũng đổi tên ở mọi nơi như /rename"]),
     ("1.44.1", ["Khi tool tự cập nhật từ GitHub trên server (không qua lệnh /update), bot cũng báo \"⬆️ Đã cập nhật vX → vY\" kèm change log như sau /update. Trước đây tool chỉ âm thầm khởi động lại bản mới nên không biết đã lên bản mới chưa"]),
     ("1.44.0", ["Lệnh mới /resetper: bắt đầu tính lại /per từ đầu (vd khi sang tháng mới). Sau khi reset, 1 day / This week / This Month / Position History chỉ tính các lệnh đóng sau mốc reset, và biểu đồ balance vẽ lại từ mốc đó",
                 "Bot hỏi xác nhận trước khi reset (nút hết hạn sau 10 phút). Không xoá gì: lịch sử lệnh vẫn trên sàn, balance_log.csv được sao lưu thành balance_log-ngày-giờ.csv, và /resetper → ↩️ quay về mốc cũ bất cứ lúc nào",
@@ -2111,10 +2113,13 @@ async def cc_close(chat, amount):
         log(f"⚠️ Không gửi được bảng /status sau khi đóng: {type(e).__name__}: {str(e)[:100]}")
 
 
+_watch_seen = set()        # (ten acc, ma lenh dong) da bao roi (/rename doi ten trong nay luon)
+
+
 async def close_watch_loop():
     """Position giam / bien mat -> hoi Bybit ly do (TP / SL / thanh ly / dong tay) va PnL da gom phi, bao qua bot.
     Lenh do chinh tool dong (ma bb...) da duoc bao roi -> bo qua."""
-    pending, seen = [], set()
+    pending, seen = [], _watch_seen
     while True:
         await asyncio.sleep(1)
         try:
@@ -4041,6 +4046,7 @@ HELP_ITEMS = [
     ("/status", "Xem position, phí và PnL từng acc — tin tự cập nhật liên tục, kèm chart nến 1m khi có position"),
     ("/per", "Performance của các acc: 1 day / This week / This Month, và Position History"),
     ("/resetper", "Reset /per: tính lại PnL và vẽ lại biểu đồ balance từ bây giờ (vd sang tháng mới). Có hỏi xác nhận, không xoá dữ liệu cũ, quay lại được"),
+    ("/rename cũ mới", "Đổi tên 1 acc ở mọi nơi trong bot (/keys, /status, /per, Position History, Order Template…). Vd: /rename Acc1 sub1. Có hỏi xác nhận, API key giữ nguyên"),
     ("/buy #coin size tp sl", "Mở Long ngay trên tất cả acc. size = USDT, tp/sl = % so với entry. Vd: /buy #eth 1000 10 2. Coin tên toàn số phải có #: /buy #4 1000 10 2"),
     ("/sell #coin size tp sl", "Mở Short ngay trên tất cả acc (ngược với /buy). TP khi giá giảm tp%, SL khi giá tăng sl%. Vd: /sell #eth 1000 10 2"),
     ("/buyall #coin tp sl", "Mở Long toàn bộ vốn mỗi acc với đòn bẩy max của coin — size lớn nhất có thể. Vd: /buyall #evaa 10 2"),
@@ -4986,6 +4992,8 @@ async def handle_callback(cq):
         return await answer()
     if data.startswith("pr:"):                 # /resetper: xac nhan / huy / quay ve moc cu
         return await per_reset_cb(cq, data, answer)
+    if data.startswith("rn:"):                 # /rename: xac nhan / huy
+        return await rename_cb(cq, data, answer)
     if data.startswith("hx:"):                 # Position History: mo / dong chi tiet 1 lenh
         info = per_msgs.setdefault(mid, {"mode": "sep", "photo": None})
         op = set(info.get("open") or set())
@@ -5828,6 +5836,174 @@ async def per_reset_cb(cq, data, answer):
         asyncio.create_task(per_send(chat, "m"))
         return
     return await answer()
+
+
+# --- /rename: doi ten 1 acc o MOI noi tool luu ten acc. API key, lich su tren san, balance_log.csv giu nguyen ---
+RENAME_TTL = 600           # nut xac nhan het han sau 10 phut
+ACC_NAME_RE = r"[A-Za-z0-9_-]{1,16}"
+rename_wait = {}           # id nut -> (ten cu, ten moi, luc hoi): ten cu co the dai / co ky tu la (dat tu web) nen khong nhet vao nut
+
+
+def acc_find(name):
+    """Ten go tu Telegram -> ten dung trong config (khop dung, hoac khong phan biet hoa / thuong neu chi khop 1 acc) | None"""
+    names = [str(a.get("name") or "") for a in cfg["accounts"]]
+    if name in names:
+        return name
+    m = [n for n in names if n.lower() == str(name).lower()]
+    return m[0] if len(m) == 1 else None
+
+
+def rename_problem(old, new):
+    """-> (ten acc dung | None, ly do khong doi duoc | '')"""
+    real = acc_find(old)
+    if real is None:
+        return None, f"Không có acc tên '{old}'. Xem tên các acc bằng /keys."
+    if not re.fullmatch(ACC_NAME_RE, new or ""):
+        return real, "Tên mới chỉ gồm chữ, số, _ hoặc - (tối đa 16 ký tự, không dấu cách)."
+    if new == real:
+        return real, f"Acc này đã tên là {real} rồi."
+    if any(str(a.get("name") or "").lower() == new.lower() and a.get("name") != real for a in cfg["accounts"]):
+        return real, f"Tên {new} đã có acc khác dùng — chọn tên khác."
+    if busy["n"]:
+        return real, "Đang có lệnh vào / đóng — đợi xong rồi đổi tên."
+    return real, ""
+
+
+def _rename_refs(old, new):
+    """Doi ten acc trong moi du lieu tool luu theo ten acc (tru danh sach acc + client). -> so muc da doi"""
+    n = 0
+    plans = cfg.get("plans") or {}                 # Order Template / Trailing: "acc:SYM", "trail:acc:SYM", {"acc": ...}
+    for k in list(plans):
+        pl = plans[k]
+        nk = k
+        if k.startswith(old + ":"):
+            nk = new + k[len(old):]
+        elif k.startswith("trail:" + old + ":"):
+            nk = "trail:" + new + k[len("trail:" + old):]
+        hit = isinstance(pl, dict) and pl.get("acc") == old
+        if hit:
+            pl["acc"] = new
+        if nk != k:
+            plans[nk] = plans.pop(k)
+        n += bool(hit or nk != k)
+    for key in ("tpsl_live", "tpsl_hist"):         # TP / SL tung acc (cho Position History): "acc:SYM"
+        d = cfg.get(key) or {}
+        for k in [k for k in d if k.startswith(old + ":")]:
+            d[new + k[len(old):]] = d.pop(k)
+            n += 1
+    lk = cfg.get("lev_known") or {}                # don bay da biet: "acc|SYM"
+    for k in [k for k in lk if k.startswith(old + "|")]:
+        lk[new + k[len(old):]] = lk.pop(k)
+        n += 1
+    for b in ((cfg.get("realized") or {}).get("by") or {}).values():   # Realized theo coin: danh sach acc
+        if old in (b.get("accs") or []):
+            b["accs"] = [new if a == old else a for a in b["accs"]]
+            n += 1
+    for d in (status, margin_mode, ws_trade, pos_dirty):    # bo nho dang chay: ten acc -> ...
+        if old in d:
+            d[new] = d.pop(old)
+    if old in hedge_accs:
+        hedge_accs.discard(old)
+        hedge_accs.add(new)
+    for d in (lev_cache, _per_cache):                       # (ten acc, ...) -> ...
+        for k in [k for k in d if isinstance(k, tuple) and k and k[0] == old]:
+            d[(new,) + k[1:]] = d.pop(k)
+    for k in [k for k in _watch_seen if k[0] == old]:      # lenh dong da bao (khong bao lai)
+        _watch_seen.discard(k)
+        _watch_seen.add((new,) + k[1:])
+    return n
+
+
+def rename_many(pairs, accounts=True):
+    """Doi ten nhieu acc 1 luc [(cu, moi)] (qua ten tam -> doi cheo A<->B van dung). -> so muc du lieu da doi"""
+    pairs = [(o, w) for o, w in pairs if o and w and o != w]
+    tmp = [(o, f"\x00rn{i}", w) for i, (o, w) in enumerate(pairs)]
+    n = 0
+    for step in ((o, t) for o, t, _ in tmp), ((t, w) for _, t, w in tmp):
+        for a, b in list(step):
+            if accounts:
+                for x in cfg["accounts"]:
+                    if x.get("name") == a:
+                        x["name"] = b
+            for c in clients:                  # doi ngay tren client dang chay (giu ket noi, lenh dang theo doi)
+                if c.name == a:
+                    c.name = b
+            n += _rename_refs(a, b)
+    return n
+
+
+def acc_rename(old, new):
+    n = rename_many([(old, new)])
+    save_cfg()
+    live_refresh_now()
+    return n
+
+
+def rename_ask(old, new):
+    """/rename cu moi (da kiem tra) -> (tin hoi xac nhan, ban phim)"""
+    text = (f"✏️ Đổi tên acc {old} → {new}?\n"
+            f"Sau khi đổi, mọi chỗ trong bot dùng tên {new}: /keys, /status, /per (cả số liệu và Position History đã có), "
+            "Order Template / Trailing đang chạy, TP/SL đã ghi cho Position History, báo cáo đóng lệnh.\n"
+            "Không đổi gì trên sàn: API key, position, lệnh đang chờ giữ nguyên.")
+    rid = f"{int(time.time())}{len(rename_wait) % 100:02d}"
+    for k in [k for k, v in rename_wait.items() if time.time() - v[2] > RENAME_TTL * 3]:
+        rename_wait.pop(k)
+    rename_wait[rid] = (old, new, time.time())
+    kb = {"inline_keyboard": [[{"text": f"✅ Đổi thành {new}", "callback_data": f"rn:go:{rid}"},
+                               {"text": "✖️ Huỷ", "callback_data": "rn:x"}]]}
+    return text, kb
+
+
+def rename_usage():
+    names = ", ".join(str(a.get("name")) for a in cfg["accounts"]) or "chưa có acc nào"
+    return f"Cách dùng: /rename tên-cũ tên-mới — vd /rename Acc1 sub1\nAcc hiện có: {names}"
+
+
+async def rename_send(chat, args, umid=None):
+    if len(args) != 2:
+        return send(chat, rename_usage())
+    real, why = rename_problem(args[0], args[1])
+    if why:
+        return send(chat, f"⚠️ Chưa đổi. {why}")
+    text, kb = rename_ask(real, args[1])
+    rm, _ = await _send(chat, text, kb)
+    track_new("rename", chat, rm, umid)
+
+
+async def rename_cb(cq, data, answer):
+    """Nut duoi tin /rename: rn:go:<id> | rn:x"""
+    msg = cq.get("message") or {}
+    chat = (msg.get("chat") or {}).get("id") or cfg["bot_owner_id"]
+    mid = msg.get("message_id")
+
+    async def show(text):
+        await bot_api("editMessageText", _quiet=True, chat_id=chat, message_id=mid, text=text)
+    if data == "rn:x":
+        await answer("Đã huỷ")
+        return await show("✖️ Đã huỷ đổi tên — không có gì thay đổi.")
+    w = rename_wait.get(data[6:]) if data.startswith("rn:go:") else None
+    if not w:
+        await answer("Hết hạn — gõ lại /rename", True)
+        return await show("⌛ Tin xác nhận đã hết hạn (bot vừa khởi động lại hoặc quá 10 phút) — gõ lại /rename nếu vẫn muốn đổi.")
+    old, new, asked = w
+    names = [a.get("name") for a in cfg["accounts"]]
+    if new in names and old not in names:
+        await answer("Đã đổi rồi")
+        return await show(f"✅ Đã đổi tên {old} → {new}.")
+    if time.time() - asked > RENAME_TTL:
+        await answer("Hết hạn — gõ lại /rename", True)
+        return await show(f"⌛ Tin xác nhận đã hết hạn ({RENAME_TTL // 60} phút) — gõ lại /rename {old} {new} nếu vẫn muốn đổi.")
+    if old not in names:
+        await answer("Không còn acc này", True)
+        return await show(f"⚠️ Chưa đổi. Không còn acc tên '{old}'.")
+    real, why = rename_problem(old, new)
+    if why:
+        await answer("Chưa đổi", True)
+        return await show(f"⚠️ Chưa đổi. {why}")
+    n = acc_rename(old, new)
+    log(f"✏️ Đổi tên acc {old} → {new} ({n} mục dữ liệu) (từ Telegram)")
+    await answer(f"Đã đổi thành {new}")
+    await show(f"✅ Đã đổi tên {old} → {new}.\n\n" + keys_text())
 
 
 # Font 5x7 cho chu so va vai ky tu, de ve nhan truc ma khong can thu vien ngoai
@@ -7353,6 +7529,9 @@ async def handle_update(u):
             elif cmd == "/resetper":
                 asyncio.create_task(per_reset_send(chat, umid))
                 return
+            elif cmd == "/rename":
+                asyncio.create_task(rename_send(chat, (m.get("text") or "").split()[1:], umid))
+                return
             elif cmd == "/update":
                 log("⬆️ /update (từ Telegram)")
                 track_new("update", chat, umid)            # xoa tin /update cu ngay tu dau
@@ -7429,6 +7608,11 @@ async def h_save_cfg(req):
             continue
         secret = (a.get("secret") or "").strip() or old.get(key, "")
         accs.append({"name": (a.get("name") or f"Acc{i+1}").strip(), "key": key, "secret": secret})
+    was = {a.get("key"): a.get("name") for a in cfg["accounts"]}
+    ren = [(was[a["key"]], a["name"]) for a in accs if was.get(a["key"]) and was[a["key"]] != a["name"]]
+    if ren:                                    # doi ten acc tren web (cung key) -> doi ten o moi noi nhu /rename
+        rename_many(ren, accounts=False)
+        log("✏️ Đổi tên acc (từ web): " + ", ".join(f"{o} → {w}" for o, w in ren))
     cfg["accounts"] = accs
     if "widgets" in d:
         cfg["widgets"] = str(d["widgets"]) != "0"
@@ -7682,6 +7866,42 @@ def selftest():
     cfg["realized"] = {"pnl": -0.5, "fee": 0.1, "n": 1}
     assert len(realized_lines()) == 3 and live_kb()
     cfg["realized"] = {"pnl": 0.0, "fee": 0.0, "n": 0}
+    # /rename: ten cu khong con o bat ky dau (config + bo nho), ten acc khac khong bi dong toi
+    _bk = {k: json.loads(json.dumps(cfg.get(k))) for k in ("accounts", "plans", "tpsl_live", "tpsl_hist", "lev_known", "realized")}
+    cfg["accounts"] = [{"name": "Acc1", "key": "k1", "secret": "s1"}, {"name": "Acc10", "key": "k2", "secret": "s2"},
+                       {"name": "trail", "key": "k3", "secret": "s3"}]
+    cfg["plans"] = {"Acc1:ETHUSDT": {"type": "ptp", "acc": "Acc1", "sym": "ETHUSDT"},
+                    "trail:Acc1:ETHUSDT": {"type": "trail", "acc": "Acc1", "sym": "ETHUSDT", "rate": 1},
+                    "Acc10:ETHUSDT": {"type": "ptp", "acc": "Acc10", "sym": "ETHUSDT"},
+                    "trail:Acc10:ETHUSDT": {"type": "trail", "acc": "Acc10", "sym": "ETHUSDT", "rate": 1}}
+    cfg["tpsl_live"] = {"Acc1:ETHUSDT": {"src": "x"}, "Acc10:ETHUSDT": {"src": "y"}}
+    cfg["tpsl_hist"] = {"Acc1:BTCUSDT": [{"src": "x", "end": 1}], "Acc10:BTCUSDT": [{"src": "y", "end": 1}]}
+    cfg["lev_known"] = {"Acc1|ETHUSDT": 5, "Acc10|ETHUSDT": 7}
+    cfg["realized"] = {"pnl": 1.0, "fee": 0.0, "n": 1, "by": {"ETHUSDT": {"pnl": 1.0, "fee": 0.0, "accs": ["Acc1", "Acc10"], "est": False}}}
+    _cl = clients[:]
+    clients[:] = [Bybit("Acc1", "k1", "s1", ENVS["demo"]), Bybit("Acc10", "k2", "s2", ENVS["demo"])]
+    status["Acc10"] = {"balance": 2.0, "error": "", "t": 0, "positions": []}
+    lev_cache[("Acc1", "ETHUSDT")], hedge_accs_had = 5, set(hedge_accs)
+    hedge_accs.add("Acc1")
+    _watch_seen.add(("Acc1", "oid1"))
+    assert rename_problem("acc1", "sub1") == ("Acc1", "") and rename_problem("Acc1", "ACC10")[1] and rename_problem("x", "y")[0] is None
+    assert rename_problem("Acc1", "a b")[1] and rename_problem("Acc1", "x" * 17)[1] and rename_problem("Acc1", "Acc1")[1]
+    assert "rn:go:" in json.dumps(rename_ask("Acc1", "sub1")[1]) and "/rename" in HELP_TEXT
+    assert acc_rename("Acc1", "sub1") >= 7
+    _all = json.dumps([cfg, list(status), list(lev_cache), sorted(hedge_accs), [c.name for c in clients], sorted(_watch_seen)], default=str)
+    assert '"Acc1"' not in _all and "Acc1:" not in _all and "Acc1|" not in _all, _all
+    assert cfg["plans"]["trail:sub1:ETHUSDT"]["acc"] == "sub1" and cfg["plans"]["trail:Acc10:ETHUSDT"]["acc"] == "Acc10"
+    assert cfg["tpsl_hist"]["sub1:BTCUSDT"][0]["src"] == "x" and cfg["tpsl_hist"]["Acc10:BTCUSDT"][0]["src"] == "y"
+    assert cfg["lev_known"] == {"sub1|ETHUSDT": 5, "Acc10|ETHUSDT": 7} and status["sub1"]["balance"] == 1.0
+    assert cfg["realized"]["by"]["ETHUSDT"]["accs"] == ["sub1", "Acc10"] and ("sub1", "ETHUSDT") in lev_cache
+    rename_many([("sub1", "Acc10"), ("Acc10", "sub1")])           # doi cheo 2 acc
+    assert [a["name"] for a in cfg["accounts"]][:2] == ["Acc10", "sub1"] and cfg["lev_known"] == {"Acc10|ETHUSDT": 5, "sub1|ETHUSDT": 7}
+    assert cfg["plans"]["trail:Acc10:ETHUSDT"]["rate"] == 1 and cfg["plans"]["Acc10:ETHUSDT"]["acc"] == "Acc10"
+    clients[:] = _cl
+    for _k in ("Acc1", "Acc10", "sub1"):
+        status.pop(_k, None)
+    lev_cache.clear(); _watch_seen.clear(); hedge_accs.clear(); hedge_accs.update(hedge_accs_had); live_refresh_now()
+    cfg.update(_bk)
     assert CHANGELOG[0][0] == VERSION, "CHANGELOG thieu ban hien tai"
     assert status_text() and HELP_TEXT and "__VERSION__" in HTML and chan_norm() is not None
     risk_tiers["TSTUSDT"] = [(4000.0, 50.0), (20000.0, 20.0), (100000.0, 10.0)]

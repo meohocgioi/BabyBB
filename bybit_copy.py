@@ -2113,10 +2113,13 @@ async def cc_close(chat, amount):
         log(f"⚠️ Không gửi được bảng /status sau khi đóng: {type(e).__name__}: {str(e)[:100]}")
 
 
+_watch_seen = set()        # (ten acc, ma lenh dong) da bao roi (/rename doi ten trong nay luon)
+
+
 async def close_watch_loop():
     """Position giam / bien mat -> hoi Bybit ly do (TP / SL / thanh ly / dong tay) va PnL da gom phi, bao qua bot.
     Lenh do chinh tool dong (ma bb...) da duoc bao roi -> bo qua."""
-    pending, seen = [], set()
+    pending, seen = [], _watch_seen
     while True:
         await asyncio.sleep(1)
         try:
@@ -5905,6 +5908,9 @@ def _rename_refs(old, new):
     for d in (lev_cache, _per_cache):                       # (ten acc, ...) -> ...
         for k in [k for k in d if isinstance(k, tuple) and k and k[0] == old]:
             d[(new,) + k[1:]] = d.pop(k)
+    for k in [k for k in _watch_seen if k[0] == old]:      # lenh dong da bao (khong bao lai)
+        _watch_seen.discard(k)
+        _watch_seen.add((new,) + k[1:])
     return n
 
 
@@ -7877,11 +7883,12 @@ def selftest():
     status["Acc10"] = {"balance": 2.0, "error": "", "t": 0, "positions": []}
     lev_cache[("Acc1", "ETHUSDT")], hedge_accs_had = 5, set(hedge_accs)
     hedge_accs.add("Acc1")
+    _watch_seen.add(("Acc1", "oid1"))
     assert rename_problem("acc1", "sub1") == ("Acc1", "") and rename_problem("Acc1", "ACC10")[1] and rename_problem("x", "y")[0] is None
     assert rename_problem("Acc1", "a b")[1] and rename_problem("Acc1", "x" * 17)[1] and rename_problem("Acc1", "Acc1")[1]
     assert "rn:go:" in json.dumps(rename_ask("Acc1", "sub1")[1]) and "/rename" in HELP_TEXT
     assert acc_rename("Acc1", "sub1") >= 7
-    _all = json.dumps([cfg, list(status), list(lev_cache), sorted(hedge_accs), [c.name for c in clients]], default=str)
+    _all = json.dumps([cfg, list(status), list(lev_cache), sorted(hedge_accs), [c.name for c in clients], sorted(_watch_seen)], default=str)
     assert '"Acc1"' not in _all and "Acc1:" not in _all and "Acc1|" not in _all, _all
     assert cfg["plans"]["trail:sub1:ETHUSDT"]["acc"] == "sub1" and cfg["plans"]["trail:Acc10:ETHUSDT"]["acc"] == "Acc10"
     assert cfg["tpsl_hist"]["sub1:BTCUSDT"][0]["src"] == "x" and cfg["tpsl_hist"]["Acc10:BTCUSDT"][0]["src"] == "y"
@@ -7893,7 +7900,7 @@ def selftest():
     clients[:] = _cl
     for _k in ("Acc1", "Acc10", "sub1"):
         status.pop(_k, None)
-    lev_cache.clear(); hedge_accs.clear(); hedge_accs.update(hedge_accs_had); live_refresh_now()
+    lev_cache.clear(); _watch_seen.clear(); hedge_accs.clear(); hedge_accs.update(hedge_accs_had); live_refresh_now()
     cfg.update(_bk)
     assert CHANGELOG[0][0] == VERSION, "CHANGELOG thieu ban hien tai"
     assert status_text() and HELP_TEXT and "__VERSION__" in HTML and chan_norm() is not None

@@ -118,7 +118,7 @@ async def main():
     print("ready:", b.VERSION, b.cfg["env"], [c.name for c in b.clients], flush=True)
     sym = COIN.upper() + "USDT"
     await say(f"/buy #{COIN.lower()} 250 10 2", 8)
-    await b.apply_template("v1", sym)
+    await b.apply_template("p1", sym)
     await asyncio.sleep(5)
     h0 = await hist()
     had = {k: [x for x in (b.cfg.get(k) or {}) if x.startswith((old + ":", "trail:" + old + ":", old + "|"))]
@@ -135,7 +135,7 @@ async def main():
         check("/rename trùng tên acc khác → báo lỗi", "đã có acc khác" in t)
     t = await say(f"/rename {old.lower()} {NEW}")
     go = next((x["callback_data"] for x in keyboard() if x["callback_data"].startswith("rn:go:")), "")
-    check("/rename hỏi xác nhận (chưa đổi, không phân biệt hoa thường)", go and "Đổi tên acc" in t and b.clients[0].name == old)
+    check("/rename hỏi xác nhận (chưa đổi, không phân biệt hoa thường)", go and "Đổi tên acc" in t and b.clients[0].name == old, t[:200])
     t = await press("rn:x", mid[0])
     check("   ✖️ Huỷ → không đổi gì", "Đã huỷ" in t and b.clients[0].name == old)
     await say(f"/rename {old} {NEW}")

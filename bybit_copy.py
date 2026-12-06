@@ -6712,7 +6712,11 @@ async def handle_update(u):
                 log(f"Bỏ qua lệnh bot cũ ({age:.0f}s): {(m.get('text') or '')[:40]}")
                 return
             if chat != str(cfg["bot_owner_id"]).strip():
-                send(chat, f"Chat ID của bạn: {chat}\nNhập số này vào ô 'Chat ID chủ bot' trên tool.")
+                if SERVER:      # server khong co giao dien web: chu bot do nguoi cai dat server dat trong config.json
+                    send(chat, f"Chat ID của bạn: {chat}\nBot này chỉ nhận lệnh từ chủ bot."
+                         + ("" if str(cfg["bot_owner_id"]).strip() else " Bot chưa có chủ — gửi số trên cho người cài đặt server."))
+                else:
+                    send(chat, f"Chat ID của bạn: {chat}\nNhập số này vào ô 'Chat ID chủ bot' trên tool.")
                 return
             fill = live.get("fill")
             if fill and cmd.startswith("/"):

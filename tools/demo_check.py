@@ -30,7 +30,7 @@ async def say(text, wait=4):
         print("   ", c[0], "ok" if c[1] else "FAIL " + c[2], "::", c[3])
     if len(calls) > 4: print(f"    (+{len(calls)-4} lời gọi Telegram nữa, lỗi: {sum(1 for c in calls if not c[1])})")
 async def main():
-    asyncio.create_task(b.main())
+    keep = asyncio.create_task(b.main())      # giu tham chieu, khong thi task bi don mat
     for _ in range(40):
         await asyncio.sleep(1)
         if b.botst.get("ok") and b.instruments and all((b.status.get(c.name) or {}).get("t") for c in b.clients): break

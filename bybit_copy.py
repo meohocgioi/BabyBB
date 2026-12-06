@@ -4,10 +4,11 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.44.0"
+VERSION = "1.44.1"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.44.1", ["Khi tool tự cập nhật từ GitHub trên server (không qua lệnh /update), bot cũng báo \"⬆️ Đã cập nhật vX → vY\" kèm change log như sau /update. Trước đây tool chỉ âm thầm khởi động lại bản mới nên không biết đã lên bản mới chưa"]),
     ("1.44.0", ["Lệnh mới /resetper: bắt đầu tính lại /per từ đầu (vd khi sang tháng mới). Sau khi reset, 1 day / This week / This Month / Position History chỉ tính các lệnh đóng sau mốc reset, và biểu đồ balance vẽ lại từ mốc đó",
                 "Bot hỏi xác nhận trước khi reset (nút hết hạn sau 10 phút). Không xoá gì: lịch sử lệnh vẫn trên sàn, balance_log.csv được sao lưu thành balance_log-ngày-giờ.csv, và /resetper → ↩️ quay về mốc cũ bất cứ lúc nào",
                 "Sau khi reset, chân bảng /per ghi thêm balance TB mỗi acc lúc reset → bây giờ (lời / lỗ tính bằng USDT và %)"]),
@@ -6764,6 +6765,27 @@ async def send_update_note():
             log(f"Gửi change log lỗi: {type(e).__name__}: {str(e)[:100]}")
 
 
+def note_version_change():
+    """Khoi dong voi ban khac lan chay truoc (vd server tu cap nhat tu GitHub, khong qua /update)
+    -> bot gui change log nhu sau /update. Ghi lai ban dang chay vao config (ran_version)."""
+    ran = str(cfg.get("ran_version") or "")
+    if not ran and GIT_MODE:           # config cu chua co ran_version: lay ban truoc lan git reset gan nhat (auto-deploy)
+        ok, src = git("show", "ORIG_HEAD:bybit_copy.py", timeout=15)
+        m = re.search(r'^VERSION = "([^"]+)"', src, re.M) if ok else None
+        ran = m.group(1) if m else ""
+    if ran and ran != VERSION and not cfg.get("update_note"):
+        if ver_key(ran) < ver_key(VERSION):
+            cfg["update_note"] = f"⬆️ Đã cập nhật {ran} → {VERSION} ({'server tự cập nhật từ GitHub' if GIT_MODE else 'cài bản mới'})"
+        else:
+            cfg["update_note"] = f"↩️ Tool đang chạy bản {VERSION} (lần trước chạy bản {ran})"
+        log(cfg["update_note"])
+    cfg["ran_version"] = VERSION
+    try:
+        save_cfg()
+    except Exception as e:
+        log(f"⚠️ Không ghi được config.json ở {DATA_DIR}: {e}")
+
+
 async def tg_keepalive():
     """Giu san 1 ket noi toi Telegram de tin tra loi khong phai mo ket noi moi."""
     while True:
@@ -7825,6 +7847,7 @@ async def main():
         log(f"Tải danh sách hợp đồng lỗi: {e}")
     for k in ("tg_api_id", "tg_api_hash", "tg_phone", "channel_title"):
         cfg.pop(k, None)
+    note_version_change()
 
     if SERVER:
         try:

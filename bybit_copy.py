@@ -9,7 +9,7 @@ VERSION = "1.42.0"
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
     ("1.42.0", ["Tool chạy được trên server Linux 24/7 (AWS) như một dịch vụ: tự chạy lại khi lỗi hoặc khi server khởi động lại, và báo qua bot mỗi lần khởi động lại ngoài ý muốn. Chạy trên Windows bằng BabyBB.bat vẫn y như cũ",
-                "Trên server, mọi cài đặt làm được ngay trong Telegram, không cần mở giao diện web: /keys xem acc, /addkey thêm hoặc thay API key (tin chứa key bị xoá ngay), /delkey xoá acc, /env đổi Mainnet / Demo / Testnet, /channel đổi kênh nghe lệnh, /mode, /unit, /custom",
+                "Trên server, mọi cài đặt làm được ngay trong Telegram, không cần mở giao diện web: /keys xem acc, /addkey thêm hoặc thay API key (tin chứa key bị xoá ngay; key Read-Only hoặc thiếu quyền vào lệnh bị từ chối kèm lý do), /delkey xoá acc, /env đổi Mainnet / Demo / Testnet, /channel đổi kênh nghe lệnh, /mode, /unit, /custom",
                 "Trên server, /update lấy bản mới thẳng từ GitHub bằng git, chạy thử trước khi thay; bản mới lỗi khi khởi động thì tự quay về bản cũ và không tự cập nhật lại đúng bản lỗi đó",
                 "Khi tool được yêu cầu khởi động lại (cập nhật, bảo trì server), tool chờ lệnh đang vào / đang đóng chạy xong rồi mới dừng",
                 "Server tự phát hiện tool bị treo (không phản hồi 90 giây) và khởi động lại",
@@ -4068,6 +4068,19 @@ def keys_text():
     return "\n".join(L)
 
 
+def key_problem(info):
+    """Thong tin key tu Bybit (/v5/user/query-api) -> ly do key khong vao lenh duoc, hoac "" neu on / khong ro."""
+    if not info:
+        return ""
+    if str(info.get("readOnly")) == "1":
+        return "API key này đang là Read-Only (chỉ đọc) nên không vào lệnh được. Tạo lại key và chọn Read-Write, quyền Contract → Orders + Positions."
+    ct = (info.get("permissions") or {}).get("ContractTrade") or []
+    miss = [x for x in ("Order", "Position") if x not in ct]
+    if miss:
+        return f"API key này thiếu quyền Contract → {' + '.join(m + 's' for m in miss)}. Bật quyền đó (Read-Write) rồi thêm lại."
+    return ""
+
+
 async def reload_env():
     rebuild_clients()
     instruments.clear()
@@ -4104,6 +4117,16 @@ async def cfg_command(cmd, args, chat, umid):
         if r.get("retCode") != 0:
             return (f"⚠️ Chưa lưu gì. Bybit ({cfg['env']}) từ chối key này: {hide_secrets(str(r.get('retMsg'))[:120]).replace(key, '***').replace(secret, '***')}\n"
                     "Kiểm tra: key đúng môi trường, đã thêm IP của server vào key, quyền Contract Orders + Positions. Tin của bạn đã được xoá.")
+        warn = ""
+        try:                                       # quyen cua key: chi doc / thieu quyen vao lenh -> khong luu
+            info = (await test.req("GET", "/v5/user/query-api")).get("result") or {}
+        except Exception:
+            info = {}
+        why = key_problem(info)
+        if why:
+            return f"⚠️ Chưa lưu gì. {why} Tin của bạn đã được xoá."
+        if (info.get("permissions") or {}).get("Wallet"):
+            warn = "\n⚠️ Key này có quyền Wallet (chuyển / rút tiền). Tool không cần quyền đó — nên tạo key chỉ có Contract Orders + Positions."
         new = {"name": name, "key": key, "secret": secret}
         old = next((i for i, a in enumerate(cfg["accounts"]) if a.get("name") == name), None)
         if old is None:
@@ -4113,7 +4136,7 @@ async def cfg_command(cmd, args, chat, umid):
         save_cfg()
         rebuild_clients()
         log(f"🔑 {'Thay key' if old is not None else 'Thêm acc'} {name} (từ Telegram)")
-        return f"✅ {'Đã thay key của' if old is not None else 'Đã thêm'} {name} ({mask_key(key)}) — Bybit {cfg['env']} đã nhận key. Tin chứa key đã được xoá.\n\n" + keys_text()
+        return f"✅ {'Đã thay key của' if old is not None else 'Đã thêm'} {name} ({mask_key(key)}) — Bybit {cfg['env']} đã nhận key. Tin chứa key đã được xoá.{warn}\n\n" + keys_text()
     if cmd == "/delkey":
         if len(args) != 1 or not any(a.get("name") == args[0] for a in cfg["accounts"]):
             return "⚠️ Chưa xoá gì. Cú pháp: /delkey Tên — tên đúng như trong /keys."
@@ -7247,6 +7270,8 @@ def selftest():
     assert order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 5000) == []
     instruments.pop("TBTCUSDT")
     assert mask_key("abcd1234efgh5678") == "abcd…678" and "API" not in keys_text() and set(CFG_CMDS) >= {"/keys", "/addkey", "/delkey", "/env"}
+    assert "Read-Only" in key_problem({"readOnly": 1}) and "Positions" in key_problem({"readOnly": 0, "permissions": {"ContractTrade": ["Order"]}})
+    assert key_problem({"readOnly": 0, "permissions": {"ContractTrade": ["Order", "Position"]}}) == "" and key_problem({}) == ""
     assert asyncio.run(cfg_command("/unit", ["abc"], "1", 1)).startswith("Size 1") and asyncio.run(cfg_command("/env", ["x"], "1", 1)).startswith("Môi trường")
     print("selftest ok", VERSION)
 

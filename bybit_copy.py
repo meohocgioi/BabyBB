@@ -10,7 +10,7 @@ VERSION = "1.42.0"
 CHANGELOG = [
     ("1.42.0", ["Tool chạy được trên server Linux 24/7 (AWS) như một dịch vụ: tự chạy lại khi lỗi hoặc khi server khởi động lại, và báo qua bot mỗi lần khởi động lại ngoài ý muốn. Chạy trên Windows bằng BabyBB.bat vẫn y như cũ",
                 "Trên server, mọi cài đặt làm được ngay trong Telegram, không cần mở giao diện web: /keys xem acc, /addkey thêm hoặc thay API key (tin chứa key bị xoá ngay; key Read-Only hoặc thiếu quyền vào lệnh bị từ chối kèm lý do), /delkey xoá acc, /env đổi Mainnet / Demo / Testnet, /channel đổi kênh nghe lệnh, /mode, /unit, /custom",
-                "Trên server, /update lấy bản mới thẳng từ GitHub bằng git, chạy thử trước khi thay; bản mới lỗi khi khởi động thì tự quay về bản cũ và không tự cập nhật lại đúng bản lỗi đó",
+                "Trên server, /update lấy bản mới thẳng từ GitHub bằng git (đúng nhánh đang chạy, không bao giờ lùi về bản cũ hơn), chạy thử trước khi thay; bản mới lỗi khi khởi động thì tự quay về bản cũ và không tự cập nhật lại đúng bản lỗi đó",
                 "Khi tool được yêu cầu khởi động lại (cập nhật, bảo trì server), tool chờ lệnh đang vào / đang đóng chạy xong rồi mới dừng",
                 "Server tự phát hiện tool bị treo (không phản hồi 90 giây) và khởi động lại",
                 "Sửa lỗi: sau khi tool tự đóng lệnh, đôi khi bot gửi thêm 1 tin báo đóng trùng với tiêu đề chỉ có dấu ? (Bybit chưa kịp ghi lý do đóng, hay gặp ở Demo). Giờ tool chờ Bybit tới 20 giây để nhận ra đó là lệnh do chính tool đóng và không báo trùng, Realized không bị cộng 2 lần. Nếu hết 20 giây Bybit vẫn chưa trả lý do, tiêu đề ghi rõ ❔ Chưa rõ lý do",
@@ -7040,9 +7040,16 @@ def _selftest_file(path):
         return False, str(e)
 
 
+def ver_key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v)))
+
+
 async def do_update_git(source):
     """Server: lay ban moi tu GitHub bang git (nhanh main), chay thu, doi sang ban moi, khoi dong lai."""
-    ok, out = await asyncio.to_thread(git, "fetch", "-q", "origin", "main")
+    ok, br = await asyncio.to_thread(git, "rev-parse", "--abbrev-ref", "HEAD")     # cap nhat theo DUNG nhanh dang chay
+    if not ok or not br or br == "HEAD":
+        br = "main"
+    ok, out = await asyncio.to_thread(git, "fetch", "-q", "origin", br)
     if not ok:
         return False, f"Không lấy được bản mới từ GitHub: {out[-150:]}", False
     _, old = await asyncio.to_thread(git, "rev-parse", "HEAD")
@@ -7054,6 +7061,8 @@ async def do_update_git(source):
     if not m:
         return False, "Bản trên GitHub không đọc được (thiếu VERSION)", False
     new = m.group(1)
+    if ver_key(new) < ver_key(VERSION):            # khong bao gio "cap nhat" lui ve ban cu hon
+        return False, f"Bản trên GitHub ({new}) cũ hơn bản đang chạy ({VERSION}) — không cập nhật", False
     tmp = os.path.join(DATA_DIR, "bybit_copy_new.py")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(code + "\n")
@@ -7280,6 +7289,7 @@ def selftest():
     assert not any("quá lớn" in x for x in order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 100))
     assert order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 5000) == []
     instruments.pop("TBTCUSDT")
+    assert ver_key("1.41.0") < ver_key("1.42.0") < ver_key("1.42.1") < ver_key("1.100.0")
     assert mask_key("abcd1234efgh5678") == "abcd…678" and "API" not in keys_text() and set(CFG_CMDS) >= {"/keys", "/addkey", "/delkey", "/env"}
     assert "Read-Only" in key_problem({"readOnly": 1}) and "Positions" in key_problem({"readOnly": 0, "permissions": {"ContractTrade": ["Order"]}})
     assert key_problem({"readOnly": 0, "permissions": {"ContractTrade": ["Order", "Position"]}}) == "" and key_problem({}) == ""

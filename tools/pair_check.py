@@ -35,7 +35,7 @@ async def main():
     assert b.cfg["env"] == "demo"
     print("ready:", b.VERSION, b.cfg["env"], b.botst.get("name"), pos())
     for t, w in [("/buyb btc 500", 3), ("/closeb 50", 3), ("/BuyB #btc 200 5 2", 12), ("/sellb eth 300 5 2", 12),
-                 ("/buyb shib1000 100 5 2", 12), ("/closeb #btc", 12), ("/closeb", 14)]:
+                 ("/buyb shib1000 100 5 2", 12), ("/closeb #btc", 12), ("/closeb eth", 12), ("/closeb #shib1000", 12)]:
         await say(t, w)
     print("\nFINAL", pos())
     os._exit(0)

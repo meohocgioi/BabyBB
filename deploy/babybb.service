@@ -1,0 +1,32 @@
+[Unit]
+Description=BabyBB - Bybit Multi-Sub Copy bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=bot
+WorkingDirectory=/home/bot/babybb
+Environment=BABYBB_SERVER=1
+Environment=BABYBB_DATA=/home/bot/babybb-data
+Environment=BABYBB_PORT=0
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Ho_Chi_Minh
+ExecStart=/home/bot/babybb/.venv/bin/python bybit_copy.py
+# 42 = tool tu khoi dong lai sau /update
+SuccessExitStatus=42
+Restart=always
+RestartSec=2
+# tool gui nhip song 40s/lan; im lang 120s = treo -> khoi dong lai
+WatchdogSec=120
+TimeoutStartSec=90
+# tool cho lenh dang vao/dong xong (toi da 30s) roi moi thoat
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

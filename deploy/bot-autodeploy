@@ -1,0 +1,31 @@
+#!/bin/bash
+# /usr/local/sbin/bot-autodeploy — chay boi bot-autodeploy.timer (2 phut/lan, quyen root).
+# Moi bot: neu nhanh main tren GitHub co ban moi -> (chay thu neu la BabyBB) -> doi sang ban moi -> khoi dong lai dich vu.
+set -u
+deploy() {
+  local dir=$1 svc=$2 br=$3 data=${4:-} g="runuser -u bot -- git -C $1"
+  [ -d "$dir/.git" ] || return
+  [ "$($g rev-parse --abbrev-ref HEAD)" = "$br" ] || { echo "$svc: chua o nhanh $br, bo qua"; return; }
+  $g fetch -q origin "$br" || { echo "$svc: fetch loi"; return; }
+  local new; new=$($g rev-parse FETCH_HEAD)
+  [ "$($g rev-parse HEAD)" = "$new" ] && return
+  # ban nay da tung loi khi khoi dong va tool da tu quay ve ban cu -> khong deploy lai dung ban do
+  if [ -n "$data" ] && [ "$(cat "$data/bad_commit" 2>/dev/null)" = "$new" ]; then return; fi
+  # BabyBB: chay thu ban moi truoc khi thay (--selftest); khong qua thi giu ban dang chay
+  if [ -f "$dir/bybit_copy.py" ]; then
+    local tmp; tmp=$(runuser -u bot -- mktemp -d)
+    $g show "$new:bybit_copy.py" | runuser -u bot -- tee "$tmp/bybit_copy.py" >/dev/null
+    if ! runuser -u bot -- "$dir/.venv/bin/python" "$tmp/bybit_copy.py" --selftest >/dev/null 2>"$tmp/err"; then
+      echo "$svc: ban ${new:0:7} KHONG qua selftest, giu ban cu: $(tail -1 "$tmp/err")"
+      [ -n "$data" ] && echo "$new" | runuser -u bot -- tee "$data/bad_commit" >/dev/null
+      rm -rf "$tmp"; return
+    fi
+    rm -rf "$tmp"
+  fi
+  $g reset -q --hard "$new"
+  [ -f "$dir/requirements.txt" ] && runuser -u bot -- "$dir/.venv/bin/pip" install -q -r "$dir/requirements.txt"
+  systemctl is-enabled -q "$svc" && systemctl restart "$svc"
+  echo "$svc: da cap nhat len $($g log -1 --format='%h %s')"
+}
+deploy /home/bot/bbb    bbb    main
+deploy /home/bot/babybb babybb main /home/bot/babybb-data

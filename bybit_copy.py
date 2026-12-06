@@ -13,6 +13,7 @@ CHANGELOG = [
                 "Trên server, /update lấy bản mới thẳng từ GitHub bằng git, chạy thử trước khi thay; bản mới lỗi khi khởi động thì tự quay về bản cũ và không tự cập nhật lại đúng bản lỗi đó",
                 "Khi tool được yêu cầu khởi động lại (cập nhật, bảo trì server), tool chờ lệnh đang vào / đang đóng chạy xong rồi mới dừng",
                 "Server tự phát hiện tool bị treo (không phản hồi 90 giây) và khởi động lại",
+                "Sửa lỗi: sau khi tool tự đóng lệnh, đôi khi bot gửi thêm 1 tin báo đóng trùng với tiêu đề chỉ có dấu ? (Bybit chưa kịp ghi lý do đóng, hay gặp ở Demo). Giờ tool chờ Bybit tới 20 giây để nhận ra đó là lệnh do chính tool đóng và không báo trùng, Realized không bị cộng 2 lần. Nếu hết 20 giây Bybit vẫn chưa trả lý do, tiêu đề ghi rõ ❔ Chưa rõ lý do",
                 "config.json được ghi an toàn hơn (ghi xong hẳn xuống đĩa rồi mới thay file cũ, chỉ chủ máy đọc được); balance_log.csv tự dọn dòng cũ hơn 45 ngày; /debug có thêm dòng thông tin server"]),
     ("1.41.0", ["Rà soát toàn bộ phần đọc cú pháp để tool không hiểu sai ý. Nguyên tắc: tool KHÔNG ĐOÁN — lệnh chỉ có 1 cách hiểu thì mới vào, còn lại bot hỏi lại đúng phần chưa rõ",
                 "Số luôn là số, không bao giờ là coin. Bybit đang có 1 coin tên toàn số là 4 (4USDT): muốn vào coin này gõ #4, vd /buy #4 1000 5 3. Trước đây /buy 4 1000 5 3 và /buyall 4 5 3 vào thẳng coin 4",
@@ -2128,9 +2129,13 @@ async def close_watch_loop():
                 why = await order_reasons(c, [x.get("orderId") for x in recs], start - 60000) if recs else {}
                 return c, recs, why
             got = []
-            for k in range(4):                 # Bybit can vai giay moi ghi nhan xong
+            for k in range(10):                # Bybit can vai giay moi ghi nhan xong (Demo Trading co khi cham hon 10s)
                 got = await asyncio.gather(*(one(c) for c in accs.values()))
-                if all(recs for _, recs, _ in got) or k == 3:
+                have = all(recs for _, recs, _ in got)
+                # ly do dong (TP / SL / tay / tool) nam o lich su lenh, Bybit ghi sau closed-pnl: chua co thi cho them,
+                # neu khong lenh do CHINH TOOL dong bi bao lai lan nua voi tieu de "?" va Realized bi cong 2 lan
+                known = all(x.get("orderId") in why for _, recs, why in got for x in recs)
+                if (have and known) or (k >= 3 and known) or k == 9:
                     break
                 await asyncio.sleep(2)
             rows, reasons = [], set()
@@ -2162,6 +2167,8 @@ async def close_watch_loop():
             add_realized(rows)
             r0 = rows[0]
             why = " / ".join(sorted(reasons)) or "?"
+            if "?" in reasons:
+                why = why.replace("?", "❔ Chưa rõ lý do")
             title = f"{why} — {side_vn(r0['side'])} {coin_of(r0['symbol'])} đã đóng ({len(rows)} acc)"
             log(f"{title}: PnL {sum(x['pnl'] for x in rows):+.2f} USDT")
             await _send_rich(cfg["bot_owner_id"], *close_report(rows, title=title))

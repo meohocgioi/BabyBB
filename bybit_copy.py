@@ -4,10 +4,16 @@ Bybit Multi-Sub Copy Tool
 Nghe lenh tu 1 kenh Telegram -> mo Long + TP/SL tren nhieu sub account Bybit cung luc.
 Chay: bam start.bat (Windows). Giao dien: http://127.0.0.1:8787
 """
-VERSION = "1.41.0"
+VERSION = "1.42.0"
 
 # Change log: ban moi nhat o tren cung. Bot gui phan nay sau moi lan /update.
 CHANGELOG = [
+    ("1.42.0", ["Tool chạy được trên server Linux 24/7 (AWS) như một dịch vụ: tự chạy lại khi lỗi hoặc khi server khởi động lại, và báo qua bot mỗi lần khởi động lại ngoài ý muốn. Chạy trên Windows bằng BabyBB.bat vẫn y như cũ",
+                "Trên server, mọi cài đặt làm được ngay trong Telegram, không cần mở giao diện web: /keys xem acc, /addkey thêm hoặc thay API key (tin chứa key bị xoá ngay), /delkey xoá acc, /env đổi Mainnet / Demo / Testnet, /channel đổi kênh nghe lệnh, /mode, /unit, /custom",
+                "Trên server, /update lấy bản mới thẳng từ GitHub bằng git, chạy thử trước khi thay; bản mới lỗi khi khởi động thì tự quay về bản cũ và không tự cập nhật lại đúng bản lỗi đó",
+                "Khi tool được yêu cầu khởi động lại (cập nhật, bảo trì server), tool chờ lệnh đang vào / đang đóng chạy xong rồi mới dừng",
+                "Server tự phát hiện tool bị treo (không phản hồi 90 giây) và khởi động lại",
+                "config.json được ghi an toàn hơn (ghi xong hẳn xuống đĩa rồi mới thay file cũ, chỉ chủ máy đọc được); balance_log.csv tự dọn dòng cũ hơn 45 ngày; /debug có thêm dòng thông tin server"]),
     ("1.41.0", ["Rà soát toàn bộ phần đọc cú pháp để tool không hiểu sai ý. Nguyên tắc: tool KHÔNG ĐOÁN — lệnh chỉ có 1 cách hiểu thì mới vào, còn lại bot hỏi lại đúng phần chưa rõ",
                 "Số luôn là số, không bao giờ là coin. Bybit đang có 1 coin tên toàn số là 4 (4USDT): muốn vào coin này gõ #4, vd /buy #4 1000 5 3. Trước đây /buy 4 1000 5 3 và /buyall 4 5 3 vào thẳng coin 4",
                 "Lệnh thiếu số: số từ 5 trở xuống không thể là size (Bybit tối thiểu 5 USDT), số trên 100 là size. Số ở giữa có thể là size hoặc TP nên bot hỏi lại cả size TP SL thay vì tự chọn (vd /buy btc 50 5, /buy btc 100 3)",
@@ -233,7 +239,7 @@ def changelog_msg(title, entries):
               r_table(["Bản", "Thay đổi"], [[B(f"v{v}"), "\n".join(f"• {c}" for c in ch)] for v, ch in entries])]
     return "\n".join(T), blocks
 
-import asyncio, hashlib, hmac, html as htmllib, itertools, json, struct, zlib, math, os, re, sys, time, unicodedata, webbrowser
+import asyncio, hashlib, hmac, html as htmllib, itertools, json, signal, socket, struct, zlib, math, os, re, sys, time, unicodedata, webbrowser
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -243,8 +249,26 @@ import aiohttp
 from aiohttp import web
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-PORT = 8787
+# --- Chay tren server (Linux + systemd) ---
+# BABYBB_SERVER=1 : khong mo trinh duyet, /update dung git, cai dat qua Telegram, bao khi khoi dong lai
+# BABYBB_DATA=dir : noi luu config.json / balance_log.csv (mac dinh: cung thu muc voi file nay)
+# BABYBB_PORT=n   : cong giao dien web (0 = tat giao dien web)
+SERVER = os.environ.get("BABYBB_SERVER", "") not in ("", "0")
+DATA_DIR = os.path.abspath(os.environ.get("BABYBB_DATA") or BASE_DIR)
+try:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if DATA_DIR != BASE_DIR:
+        os.chmod(DATA_DIR, 0o700)
+except Exception:
+    pass
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+try:
+    PORT = int(os.environ.get("BABYBB_PORT", "8787"))
+except ValueError:
+    PORT = 8787
+GIT_MODE = SERVER and os.path.isdir(os.path.join(BASE_DIR, ".git"))
+BAD_COMMIT = os.path.join(DATA_DIR, "bad_commit")       # ban loi khi khoi dong -> auto-deploy bo qua dung ban nay
+START_T = time.time()
 RESTART_CODE = 42
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/meohocgioi/BabyBB/main/bybit_copy.py"
 SAFETY = 0.95          # chi dung 95% so du de tinh don bay (chua phi)
@@ -378,10 +402,75 @@ def load_cfg():
 
 
 def save_cfg():
+    """Ghi ra file tam (chi chu may doc duoc), day han xuong dia, roi moi thay file cu -> mat dien giua chung khong hong config."""
     tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    data = json.dumps(cfg, ensure_ascii=False, indent=2)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     os.replace(tmp, CONFIG_PATH)
+
+
+# --- systemd: bao "da san sang" + nhip song (watchdog) + dung em ---
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    try:
+        if addr[0] == "@":
+            addr = "\0" + addr[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sk:
+            sk.sendto(msg.encode(), addr)
+    except Exception:
+        pass
+
+
+async def watchdog_loop():
+    """Vong lap chinh con chay thi con gui nhip song; treo -> systemd tu khoi dong lai (WatchdogSec)."""
+    try:
+        every = max(5.0, int(os.environ.get("WATCHDOG_USEC", "0")) / 1e6 / 3)
+    except ValueError:
+        every = 30.0
+    while True:
+        sd_notify("WATCHDOG=1")
+        await asyncio.sleep(every)
+
+
+async def graceful_stop(why):
+    """SIGTERM (systemctl restart / auto-deploy / server reboot): cho lenh dang vao/dong xong roi moi thoat."""
+    if stopping["on"]:
+        return
+    stopping["on"] = True
+    log(f"⏹ Nhận yêu cầu dừng ({why}) — chờ lệnh đang chạy xong rồi thoát")
+    sd_notify("STOPPING=1")
+    for _ in range(60):
+        if not busy["n"]:
+            break
+        await asyncio.sleep(0.5)
+    try:
+        cfg["clean_stop"] = time.time()
+        save_cfg()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+stopping = {"on": False}
+
+
+def git(*args, timeout=60):
+    """Chay git trong thu muc tool. -> (ok, output)"""
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", BASE_DIR, *args], capture_output=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
 
 
 # ----------------------------------------------------------------------------
@@ -3784,7 +3873,7 @@ async def status_loop():
             if time.time() - t_sync > 60:     # ~1 phut: dong ho may co the bi Windows chinh lai bat cu luc nao
                 t_sync = time.time()
                 await sync_time()
-            if time.time() - t_ins > 600:     # ~10 phut
+            if time.time() - t_ins > (600 if instruments else 15):     # ~10 phut (chua tai duoc lan nao: thu lai sau 15s)
                 t_ins = time.time()
                 await load_instruments()
         except Exception as e:
@@ -3947,6 +4036,145 @@ HELP_ITEMS = [
     ("/setting", "Cài đặt: kiểu hiển thị /status (1m 📊 / Bar v1 / v2 / v3) và nhịp tự cập nhật /status"),
     ("/help", "Hiện danh sách lệnh này"),
 ]
+CFG_HELP = [
+    ("/keys", "Xem các acc đang cài (API key được che) và môi trường đang dùng"),
+    ("/addkey Tên apikey=apisecret", "Thêm acc, hoặc thay key của acc trùng tên. Bỏ tên thì tự đặt Acc1, Acc2… Tin chứa key bị xoá ngay sau khi lưu"),
+    ("/delkey Tên", "Xoá 1 acc khỏi tool (không đụng gì tới Bybit)"),
+    ("/env mainnet | demo | testnet", "Đổi môi trường Bybit. Chỉ đổi được khi không còn position và bot đang dừng"),
+    ("/channel @kenh | -100… | off", "Đổi kênh nghe lệnh"),
+    ("/mode follow | custom", "follow = theo đúng size/TP/SL của kênh · custom = dùng /custom"),
+    ("/unit N", "Size 1 trong lệnh kênh = N USDT"),
+    ("/custom size tp sl", "Size (USDT), TP %, SL % cho chế độ custom"),
+]
+if SERVER:
+    HELP_ITEMS[-1:-1] = CFG_HELP
+CFG_CMDS = tuple(c.split()[0] for c, _ in CFG_HELP)
+
+
+def mask_key(k):
+    k = str(k or "")
+    return (k[:4] + "…" + k[-3:]) if len(k) > 8 else "***"
+
+
+def keys_text():
+    L = [f"🔑 Acc đang cài ({len(cfg['accounts'])}) — môi trường: {cfg['env']}"]
+    for a in cfg["accounts"]:
+        st = status.get(a.get("name")) or {}
+        L.append(f"• {a.get('name')}: {mask_key(a.get('key'))}" + (f" — ⚠️ {str(st['error'])[:60]}" if st.get("error") else ""))
+    if not cfg["accounts"]:
+        L.append("Chưa có acc nào. Thêm: /addkey Acc1 apikey=apisecret")
+    ch = str(cfg.get("channel_id") or "").strip()
+    L.append(f"Kênh nghe lệnh: {ch or 'chưa đặt'} · chế độ {cfg['mode']} · unit {num(cfg['size_unit'])} USDT")
+    return "\n".join(L)
+
+
+async def reload_env():
+    rebuild_clients()
+    instruments.clear()
+    try:
+        await sync_time(True)
+        await load_instruments()
+    except Exception as e:
+        log(f"Tải danh sách hợp đồng lỗi: {e}")
+
+
+async def cfg_command(cmd, args, chat, umid):
+    """Cai dat qua Telegram (thay cho giao dien web khi chay tren server). -> cau tra loi."""
+    if cmd == "/keys":
+        return keys_text()
+    if cmd == "/addkey":
+        await tg_delete(chat, [umid])            # tin chua API secret: xoa ngay, du lenh dung hay sai
+        pair = next((a for a in args if "=" in a), "")
+        names = [a for a in args if "=" not in a]
+        key, _, secret = pair.partition("=")
+        key, secret = key.strip(), secret.strip()
+        if not (re.fullmatch(r"[A-Za-z0-9]{10,}", key) and re.fullmatch(r"[A-Za-z0-9]{20,}", secret)) or len(names) > 1:
+            return "⚠️ Chưa lưu gì. Cú pháp: /addkey Acc1 apikey=apisecret (tên acc bỏ được). Tin của bạn đã được xoá."
+        used = {a.get("name") for a in cfg["accounts"]}
+        name = names[0] if names else next(f"Acc{i}" for i in itertools.count(1) if f"Acc{i}" not in used)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", name):
+            return "⚠️ Chưa lưu gì. Tên acc chỉ gồm chữ, số, _ hoặc - (tối đa 16 ký tự). Tin của bạn đã được xoá."
+        if any(a.get("key") == key and a.get("name") != name for a in cfg["accounts"]):
+            return "⚠️ Chưa lưu gì. API key này đã được cài cho acc khác. Tin của bạn đã được xoá."
+        test = Bybit(name, key, secret, ENVS.get(cfg["env"], ENVS["mainnet"]))
+        try:
+            r = await test.req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        except Exception as e:
+            r = {"retCode": -1, "retMsg": f"{type(e).__name__}: {e}"}
+        if r.get("retCode") != 0:
+            return (f"⚠️ Chưa lưu gì. Bybit ({cfg['env']}) từ chối key này: {hide_secrets(str(r.get('retMsg'))[:120]).replace(key, '***').replace(secret, '***')}\n"
+                    "Kiểm tra: key đúng môi trường, đã thêm IP của server vào key, quyền Contract Orders + Positions. Tin của bạn đã được xoá.")
+        new = {"name": name, "key": key, "secret": secret}
+        old = next((i for i, a in enumerate(cfg["accounts"]) if a.get("name") == name), None)
+        if old is None:
+            cfg["accounts"].append(new)
+        else:
+            cfg["accounts"][old] = new
+        save_cfg()
+        rebuild_clients()
+        log(f"🔑 {'Thay key' if old is not None else 'Thêm acc'} {name} (từ Telegram)")
+        return f"✅ {'Đã thay key của' if old is not None else 'Đã thêm'} {name} ({mask_key(key)}) — Bybit {cfg['env']} đã nhận key. Tin chứa key đã được xoá.\n\n" + keys_text()
+    if cmd == "/delkey":
+        if len(args) != 1 or not any(a.get("name") == args[0] for a in cfg["accounts"]):
+            return "⚠️ Chưa xoá gì. Cú pháp: /delkey Tên — tên đúng như trong /keys."
+        if any(p for p in (status.get(args[0]) or {}).get("positions") or []):
+            return f"⚠️ Chưa xoá gì. {args[0]} đang có position — đóng position trước rồi xoá."
+        cfg["accounts"] = [a for a in cfg["accounts"] if a.get("name") != args[0]]
+        save_cfg()
+        rebuild_clients()
+        log(f"🔑 Xoá acc {args[0]} (từ Telegram)")
+        return f"✅ Đã xoá {args[0]} khỏi tool.\n\n" + keys_text()
+    if cmd == "/env":
+        v = args[0].lower() if len(args) == 1 else ""
+        if v not in ENVS:
+            return f"Môi trường đang dùng: {cfg['env']}. Đổi: /env mainnet | demo | testnet"
+        if v == cfg["env"]:
+            return f"Đang ở môi trường {v} rồi."
+        if cfg["running"] or has_pos() or busy["n"]:
+            return "⚠️ Chưa đổi. Chỉ đổi môi trường khi bot đang dừng (/stop) và không còn position nào."
+        cfg["env"] = v
+        save_cfg()
+        await reload_env()
+        log(f"🌐 Đổi môi trường sang {v} (từ Telegram)")
+        return (f"✅ Đã đổi sang {v} ({len(instruments)} hợp đồng). API key của môi trường cũ không dùng được ở đây — "
+                "thay bằng /addkey nếu /keys báo lỗi.")
+    if cmd == "/channel":
+        if len(args) != 1:
+            return f"Kênh đang nghe: {cfg.get('channel_id') or 'chưa đặt'}. Đổi: /channel @tenkenh | -100… | off"
+        v = "" if args[0].lower() == "off" else args[0]
+        if v and not re.fullmatch(r"(@?[A-Za-z][A-Za-z0-9_]{3,}|-100\d{5,}|(https?://)?t\.me/(s/)?[A-Za-z0-9_]+/?)", v):
+            return "⚠️ Chưa đổi. Kênh phải là @tenkenh, link t.me/tenkenh hoặc ID dạng -100…"
+        cfg["channel_id"] = v
+        save_cfg()
+        log(f"📡 Đổi kênh nghe lệnh: {v or '(tắt)'} (từ Telegram)")
+        return f"✅ Kênh nghe lệnh: {v or 'đã tắt'}"
+    if cmd == "/mode":
+        v = args[0].lower() if len(args) == 1 else ""
+        if v not in ("follow", "custom"):
+            return f"Chế độ đang dùng: {cfg['mode']}. Đổi: /mode follow | custom"
+        cfg["mode"] = v
+        save_cfg()
+        return f"✅ Chế độ: {v}" + (f" — size {num(cfg['custom_size'])} USDT, TP {num(cfg['custom_tp'])}%, SL {num(cfg['custom_sl'])}%" if v == "custom" else "")
+    try:
+        vals = [float(a.replace(",", ".")) for a in args]
+    except ValueError:
+        vals = []
+    if cmd == "/unit":
+        if len(vals) != 1 or vals[0] <= 0:
+            return f"Size 1 trong lệnh kênh = {num(cfg['size_unit'])} USDT. Đổi: /unit 1000"
+        cfg["size_unit"] = vals[0]
+        save_cfg()
+        return f"✅ Size 1 trong lệnh kênh = {num(vals[0])} USDT"
+    if cmd == "/custom":
+        if len(vals) != 3 or min(vals) <= 0:
+            return (f"Custom đang là: size {num(cfg['custom_size'])} USDT, TP {num(cfg['custom_tp'])}%, SL {num(cfg['custom_sl'])}%. "
+                    "Đổi: /custom 1000 10 2")
+        cfg["custom_size"], cfg["custom_tp"], cfg["custom_sl"] = vals
+        save_cfg()
+        return f"✅ Custom: size {num(vals[0])} USDT, TP {num(vals[1])}%, SL {num(vals[2])}%"
+    return "?"
+
+
 HELP_TEXT = "📖 Các lệnh:\n" + "\n".join(f"{c} — {d}" for c, d in HELP_ITEMS)
 
 
@@ -4608,6 +4836,19 @@ def live_note(r, how):
     d.append((time.time(), how, bool(r.get("ok")), str(r.get("description") or "")[:90]))
 
 
+def server_debug():
+    if not SERVER:
+        return []
+    up = time.time() - START_T
+    sha = git("rev-parse", "--short", "HEAD", timeout=5)[1] if GIT_MODE else "-"
+    try:
+        import resource
+        mem = f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.0f} MB"
+    except Exception:
+        mem = "?"
+    return [f"🖥 Server: chạy liên tục {int(up // 3600)}h{int(up % 3600 // 60):02d}m · bản git {sha} · RAM {mem} · môi trường {cfg['env']}"]
+
+
 def debug_text():
     now = time.time()
     L = [f"🔧 Debug /status — v{VERSION}",
@@ -4618,6 +4859,7 @@ def debug_text():
          f"Nhịp sửa tin: {(live.get('every', refresh_s()) if now < live.get('every_until', 0) else refresh_s()):.0f}s/lần (cài đặt {refresh_s()}s)",
          f"Ảnh tạm ẩn: {max(0, live.get('photo_off_until', 0) - now):.0f}s (lỗi ảnh liên tiếp: {live.get('photo_fail', 0)})",
          f"Đang vào/đóng lệnh (busy): {busy['n']}",
+         *server_debug(),
          "Số liệu Bybit: " + ", ".join(f"{c.name} {now - (status.get(c.name) or {}).get('t', 0):.0f}s" for c in clients)]
     if lane_stat.get("ms"):
         m = lane_stat["ms"]
@@ -5299,7 +5541,7 @@ def send_rich(chat, text, blocks):
 
 
 # --- Nhat ky balance (de ve bieu do trong /per) ---
-BAL_LOG = os.path.join(BASE_DIR, "balance_log.csv")
+BAL_LOG = os.path.join(DATA_DIR, "balance_log.csv")
 BAL_EVERY = 300            # ghi 5 phut 1 lan
 bal_hist = []              # [(unix_ts, total balance trung binh cua cac acc)]
 
@@ -5308,14 +5550,22 @@ def load_balance_log():
     bal_hist.clear()
     try:
         cutoff = time.time() - 45 * 86400
+        dropped = 0
         with open(BAL_LOG, "r", encoding="utf-8") as f:
             for line in f:
                 try:
                     t, v = line.strip().split(",")[:2]
                     if float(t) >= cutoff:
                         bal_hist.append((float(t), float(v)))
+                    else:
+                        dropped += 1
                 except Exception:
                     continue
+        if dropped > 2000:             # don dong cu hon 45 ngay (file khong phinh mai khi chay 24/7)
+            tmp = BAL_LOG + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(f"{t:.0f},{v:.4f}\n" for t, v in bal_hist)
+            os.replace(tmp, BAL_LOG)
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -6428,7 +6678,8 @@ async def handle_update(u):
                 return
             m = u.get("message") or {}
             chat = str((m.get("chat") or {}).get("id", ""))
-            log(f"📩 Bot nhận: {(m.get('text') or '(không phải tin chữ)')[:40]} (chat {chat or '?'})")
+            _t0 = (m.get('text') or '(không phải tin chữ)')
+            log(f"📩 Bot nhận: {'/addkey ***' if _t0.strip().lower().startswith('/addkey') else _t0[:40]} (chat {chat or '?'})")
             cmd = (m.get("text") or "").strip().split()[0:1]
             cmd = cmd[0].split("@")[0].lower() if cmd else ""
             if not chat:
@@ -6570,6 +6821,10 @@ async def handle_update(u):
             elif cmd == "/setting":
                 asyncio.create_task(setting_send(chat, umid))
                 return
+            elif cmd in CFG_CMDS:
+                reply = await cfg_command(cmd, (m.get("text") or "").split()[1:], chat, umid)
+                if reply is None:
+                    return
             elif cmd == "/debug":
                 rm, _ = await _send(chat, debug_text())
                 track_new("debug", chat, rm, umid)
@@ -6712,7 +6967,7 @@ async def h_manual(req):
 
 
 busy = {"n": 0}            # so lenh dang vao/dong -> khong khoi dong lai giua chung
-PENDING = os.path.join(BASE_DIR, "update_pending")   # danh dau "vua update, chua chay on dinh"
+PENDING = os.path.join(DATA_DIR, "update_pending")   # danh dau "vua update, chua chay on dinh"
 
 
 def _api_url(url):
@@ -6751,8 +7006,50 @@ def _selftest_file(path):
         return False, str(e)
 
 
+async def do_update_git(source):
+    """Server: lay ban moi tu GitHub bang git (nhanh main), chay thu, doi sang ban moi, khoi dong lai."""
+    ok, out = await asyncio.to_thread(git, "fetch", "-q", "origin", "main")
+    if not ok:
+        return False, f"Không lấy được bản mới từ GitHub: {out[-150:]}", False
+    _, old = await asyncio.to_thread(git, "rev-parse", "HEAD")
+    _, new_sha = await asyncio.to_thread(git, "rev-parse", "FETCH_HEAD")
+    if old == new_sha:
+        return True, f"Đang là bản mới nhất ({VERSION})", False
+    ok, code = await asyncio.to_thread(git, "show", "FETCH_HEAD:bybit_copy.py")
+    m = re.search(r'^VERSION\s*=\s*"([^"]+)"', code, re.M) if ok else None
+    if not m:
+        return False, "Bản trên GitHub không đọc được (thiếu VERSION)", False
+    new = m.group(1)
+    tmp = os.path.join(DATA_DIR, "bybit_copy_new.py")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(code + "\n")
+    ok, why = await asyncio.to_thread(_selftest_file, tmp)
+    try:
+        os.remove(tmp)
+    except Exception:
+        pass
+    if not ok:
+        return False, f"Bản {new} không qua được bước tự kiểm tra, giữ bản {VERSION}: {why[:150]}", False
+    for _ in range(60):
+        if not busy["n"]:
+            break
+        await asyncio.sleep(0.5)
+    ok, out = await asyncio.to_thread(git, "reset", "-q", "--hard", new_sha)
+    if not ok:
+        return False, f"Không đổi được sang bản {new}: {out[-150:]}", False
+    with open(PENDING, "w") as f:
+        f.write(f"git:{old}:{new_sha}")
+    cfg["update_note"] = f"⬆️ Đã cập nhật {VERSION} → {new} ({source})"
+    save_cfg()
+    log(f"⬆️ Update {VERSION} -> {new} ({source}, git {new_sha[:7]}), đang khởi động lại...")
+    asyncio.get_event_loop().call_later(1.0, restart)
+    return True, f"Đã update lên {new} — tool tự khởi động lại", True
+
+
 async def do_update(source="tool"):
     """Tai ban moi, kiem tra, thay file va khoi dong lai. -> (ok, msg, restart)"""
+    if GIT_MODE:
+        return await do_update_git(source)
     code, err = await fetch_latest()
     if code is None:
         return False, err, False
@@ -6949,11 +7246,13 @@ def selftest():
     assert not any("quá lớn" in x for x in order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 100))
     assert order_hints(_r, "TBTC", "TBTCUSDT", 42505.67, 3, 2, "/sell", None, 5000) == []
     instruments.pop("TBTCUSDT")
+    assert mask_key("abcd1234efgh5678") == "abcd…678" and "API" not in keys_text() and set(CFG_CMDS) >= {"/keys", "/addkey", "/delkey", "/env"}
+    assert asyncio.run(cfg_command("/unit", ["abc"], "1", 1)).startswith("Size 1") and asyncio.run(cfg_command("/env", ["x"], "1", 1)).startswith("Môi trường")
     print("selftest ok", VERSION)
 
 
 def restart():
-    if os.environ.get("BYBITCOPY_LAUNCHER"):
+    if os.environ.get("BYBITCOPY_LAUNCHER") or SERVER:
         os._exit(RESTART_CODE)          # start.bat se chay lai
     import subprocess
     env = dict(os.environ, BYBITCOPY_RESTARTED="1")
@@ -6993,6 +7292,24 @@ async def main():
     for k in ("tg_api_id", "tg_api_hash", "tg_phone", "channel_title"):
         cfg.pop(k, None)
 
+    if SERVER:
+        try:
+            lp = asyncio.get_running_loop()
+            for sg in (signal.SIGTERM, signal.SIGINT):
+                lp.add_signal_handler(sg, lambda sg=sg: asyncio.ensure_future(graceful_stop(sg.name)))
+        except Exception as e:
+            log(f"Không gắn được tín hiệu dừng: {e}")
+        if not cfg.get("update_note") and cfg.get("bot_token"):
+            # lan dung truoc la dung em (deploy / bao tri / server reboot) -> khong lam phien; khong co dau do = su co
+            if not cfg.get("clean_stop") and cfg.get("server_seen"):
+                cfg["update_note"] = f"♻️ Tool vừa tự khởi động lại trên server (v{VERSION}) sau khi bị dừng đột ngột. Position và TP/SL trên Bybit không bị ảnh hưởng. Gõ /status để kiểm tra."
+        cfg.pop("clean_stop", None)
+        cfg["server_seen"] = True
+        try:
+            save_cfg()
+        except Exception as e:
+            log(f"⚠️ Không ghi được config.json ở {DATA_DIR}: {e}")
+
     app = web.Application(middlewares=[guard])
     app.add_routes([
         web.get("/", h_index), web.get("/api/state", h_state), web.get("/api/config", h_get_cfg),
@@ -7000,11 +7317,16 @@ async def main():
         web.post("/api/stop", h_stop), web.post("/api/close", h_close),
         web.post("/api/manual", h_manual), web.post("/api/update", h_update),
     ])
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", PORT).start()
-    log(f"Tool v{VERSION} đang chạy: http://127.0.0.1:{PORT}")
-    if not os.environ.get("BYBITCOPY_RESTARTED"):
+    if PORT > 0:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", PORT).start()
+        log(f"Tool v{VERSION} đang chạy: http://127.0.0.1:{PORT}")
+    else:
+        log(f"Tool v{VERSION} đang chạy (server, không mở giao diện web — điều khiển qua Telegram)")
+    sd_notify("READY=1")
+    asyncio.create_task(watchdog_loop())
+    if PORT > 0 and not SERVER and not os.environ.get("BYBITCOPY_RESTARTED"):
         try:
             webbrowser.open(f"http://127.0.0.1:{PORT}")
         except Exception:
@@ -7173,7 +7495,29 @@ if __name__ == "__main__":
         import traceback
         traceback.print_exc()
         me = os.path.abspath(__file__)
-        if os.path.exists(PENDING) and os.path.exists(me + ".bak"):
+        pend = ""
+        try:
+            with open(PENDING) as f:
+                pend = f.read().strip()
+        except Exception:
+            pass
+        if pend.startswith("git:"):
+            try:
+                _, old_sha, new_sha = pend.split(":")
+                os.remove(PENDING)
+                with open(BAD_COMMIT, "w") as f:
+                    f.write(new_sha)
+                ok_, out_ = git("reset", "-q", "--hard", old_sha)
+                if ok_:
+                    load_cfg()
+                    cfg["update_note"] = f"⚠️ Bản {VERSION} lỗi khi khởi động ({type(e).__name__}: {str(e)[:80]}) — đã tự quay về bản cũ"
+                    save_cfg()
+                    print("Da quay ve ban cu (git), dang chay lai...")
+                    restart()
+                print("git reset loi:", out_)
+            except Exception:
+                traceback.print_exc()
+        elif os.path.exists(PENDING) and os.path.exists(me + ".bak"):
             try:
                 with open(me + ".bak", "r", encoding="utf-8") as f:
                     old = f.read()

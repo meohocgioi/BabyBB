@@ -47,3 +47,13 @@ API key **không** nằm trong `bybit_copy.py` mà nằm trong `config.json` tr�
 - Tốc độ: giá và số dư được cập nhật sẵn ở nền, đòn bẩy được đặt song song với lệnh, nên mỗi acc chỉ cần một lượt gửi tới Bybit. Con số "ms" trong tin báo là thời gian từ lúc tool nhận lệnh tới lúc cả 5 acc được Bybit xác nhận.
 - TP/SL gắn ngay vào lệnh market, sau khi khớp được chỉnh lại theo đúng giá entry thực tế.
 - Tool chỉ vào lệnh khi đang **ĐANG CHẠY**; tin cũ hơn 60 giây bị bỏ qua.
+
+## 7. Chạy trên server Linux (AWS) 24/7
+Tool chạy như một dịch vụ `systemd` (file mẫu: `deploy/babybb.service`), không cần giao diện web — mọi thứ làm qua bot Telegram.
+
+- Cài đặt và API key nằm ở `/home/bot/babybb-data/config.json` (ngoài thư mục code, chỉ user `bot` đọc được).
+- Cài đặt qua Telegram: `/keys` · `/addkey Acc1 apikey=apisecret` (tin chứa key bị xoá ngay) · `/delkey Acc1` · `/env mainnet|demo|testnet` · `/channel @kenh` · `/mode follow|custom` · `/unit 1000` · `/custom 1000 10 2`.
+- Cập nhật: bản mới được gộp vào nhánh `main` thì server tự cài trong khoảng 2 phút (`deploy/bot-autodeploy`), hoặc gõ `/update` để cài ngay. Bản mới luôn được chạy thử trước; lỗi khi khởi động thì tự quay về bản cũ.
+- Tool tự chạy lại khi lỗi, khi bị treo quá 120 giây, và khi server khởi động lại. Khởi động lại ngoài ý muốn thì bot báo qua Telegram.
+- Khi được yêu cầu dừng, tool chờ lệnh đang vào/đóng xong rồi mới dừng. Position và TP/SL nằm trên Bybit nên không bị ảnh hưởng khi tool khởi động lại.
+- Trước khi bật trên server, phải tắt hẳn tool trên máy cũ: hai nơi cùng chạy một bot Telegram sẽ tranh lệnh của nhau.
